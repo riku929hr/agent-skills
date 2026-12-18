@@ -1,112 +1,112 @@
 ---
 name: resolve-conflict
-description: 作業ブランチにベースブランチ（main など）を merge で取り込み、発生したコンフリクトを両側の変更意図を読んで解決し、検証してから push する。PR/MR が「conflicts」「マージできません」になっている、ベースブランチに追従したい、といった場面で使う。「コンフリクト解決して」「コンフリクト直して push して」「main 取り込んで」「conflict してるから何とかして」「PR がマージできない」「最新の main に追従して」等の依頼では、明示的な指示がなくても積極的に使うこと。rebase を明示的に頼まれた場合や、コンフリクトと無関係な push・PR 作成のみの依頼には使わない。
+description: Merge the base branch (main, etc.) into the working branch, resolve any conflicts by reading the intent of the changes on both sides, verify the result, and push. Use when a PR/MR shows "conflicts" or "cannot be merged", or when the user wants to catch up with the base branch. Use this proactively for requests like "resolve the conflicts", "fix the conflicts and push", "merge main in", "this is conflicting, sort it out", "the PR can't be merged", "catch up with the latest main" (e.g. 「コンフリクト解決して」「コンフリクト直して push して」「main 取り込んで」「conflict してるから何とかして」「PR がマージできない」「最新の main に追従して」), even without explicit instructions. Do not use it when rebase is explicitly requested, or for requests that only push or create a PR with no conflict involved.
 ---
 
 # resolve-conflict
 
-作業ブランチにベースブランチを **merge** で取り込み、コンフリクトを解決して push する。
+Merge the base branch into the working branch with a **merge**, resolve the conflicts, and push.
 
-rebase ではなく merge にするのは、履歴を書き換えずに済むから。通常の push で終わるので、レビュー中の PR/MR のコメント位置や、同じブランチを持っている共同作業者の手元を壊さない。このスキルでは force-push は一切しない。
+It uses merge rather than rebase because that avoids rewriting history. The change goes out as a normal push, so it does not break comment positions in a PR/MR under review, or the local copies of collaborators who have the same branch. This skill never force-pushes.
 
-## 1. 事前チェック
+## 1. Pre-checks
 
 ```bash
 git status --short --branch
 ```
 
-- **未コミットの変更がある**: 止まってユーザーに伝える。勝手に stash や commit をすると、ユーザーが意図しない内容が混ざったり、変更の所在がわからなくなったりするため
-- **すでに merge/rebase の途中**（`.git/MERGE_HEAD` や `.git/rebase-merge` がある）: 状態を報告し、続けるか中止するかを聞く
-- **今いるのがベースブランチそのもの**: 取り込む先が違うので止まる
+- **Uncommitted changes exist**: stop and tell the user. Stashing or committing on your own could mix in changes the user did not intend, or make it unclear where their changes went
+- **A merge/rebase is already in progress** (`.git/MERGE_HEAD` or `.git/rebase-merge` exists): report the state and ask whether to continue or abort
+- **Currently on the base branch itself**: stop, because the target to merge into is wrong
 
-## 2. ベースブランチを特定する
+## 2. Identify the base branch
 
-上から順に試し、最初に取れたものを使う。
+Try the following in order and use the first one that works.
 
-1. GitHub の PR: `gh pr view --json baseRefName -q .baseRefName`
-2. GitLab の MR: `glab mr view -F json | jq -r .target_branch`
-3. リモートのデフォルトブランチ: `git symbolic-ref --short refs/remotes/origin/HEAD`（`origin/` を除く）
+1. GitHub PR: `gh pr view --json baseRefName -q .baseRefName`
+2. GitLab MR: `glab mr view -F json | jq -r .target_branch`
+3. The remote's default branch: `git symbolic-ref --short refs/remotes/origin/HEAD` (strip the `origin/`)
 
-ユーザーがベースブランチを指定していれば、それを優先する。
+If the user specified a base branch, that takes priority.
 
-## 3. 取り込む
+## 3. Merge it in
 
 ```bash
 git fetch origin
 ```
 
-自分のブランチのリモート側（`origin/<作業ブランチ>`）が手元より進んでいれば、先にそれを取り込む（`git merge origin/<作業ブランチ>`）。そうしないと、最後の push が non-fast-forward で拒否される。
+If the remote side of your own branch (`origin/<working branch>`) is ahead of the local one, merge that first (`git merge origin/<working branch>`). Otherwise the final push is rejected as non-fast-forward.
 
 ```bash
 git merge origin/<base>
 ```
 
-コンフリクトが起きなければ、手順 5 の検証に進む。
+If no conflict occurs, go on to the verification in step 5.
 
-## 4. コンフリクトを解決する
+## 4. Resolve the conflicts
 
 ```bash
 git diff --name-only --diff-filter=U
 ```
 
-ファイルごとに、マーカーの中身だけを見て機械的に選ぶのではなく、**両側が何をしようとしたか**を理解してから解決する。片方を捨てると、相手の修正（バグ修正やリネームなど）が黙って消え、テストが通っても後で問題になるため。
+For each file, do not choose mechanically by looking only at the contents between the markers. Resolve it after understanding **what each side was trying to do**. Discarding one side silently drops the other side's fix (a bug fix, a rename, etc.), which can cause problems later even if the tests pass.
 
-意図を調べるには:
+To investigate the intent:
 
 ```bash
-git log --oneline --left-right HEAD...MERGE_HEAD -- <file>   # 両側でそのファイルを触ったコミット
-git diff $(git merge-base HEAD MERGE_HEAD) MERGE_HEAD -- <file>  # ベース側の変更
-git diff $(git merge-base HEAD MERGE_HEAD) HEAD -- <file>        # 自分側の変更
+git log --oneline --left-right HEAD...MERGE_HEAD -- <file>   # commits that touched the file on either side
+git diff $(git merge-base HEAD MERGE_HEAD) MERGE_HEAD -- <file>  # changes on the base side
+git diff $(git merge-base HEAD MERGE_HEAD) HEAD -- <file>        # changes on your side
 ```
 
-ファイルの種類ごとの方針:
+Policy by file type:
 
-| 種類 | 方針 |
+| Type | Policy |
 |---|---|
-| 通常のコード | 両側の意図を両立させる形で書く。例: 片方が関数をリネームし、もう片方がその関数の呼び出しを追加した → 追加された呼び出しも新しい名前にする |
-| import やリストへの追加 | 両方の追加を残す。並び順の規約（アルファベット順など）があれば従う |
-| lockfile（package-lock.json, yarn.lock, pnpm-lock.yaml, poetry.lock, Gemfile.lock, go.sum など） | 手で編集しない。元のファイル（package.json など）のコンフリクトを先に解決し、lockfile はベース側を採用（`git checkout --theirs <lockfile>`）してから、パッケージマネージャで生成し直す（`npm install`, `pnpm install`, `poetry lock --no-update` など） |
-| 自動生成ファイル（コード生成の出力、スナップショットなど） | 生成元を解決してから生成し直す |
-| 片側で削除、片側で変更 | 削除した側の意図（移動か、不要化か）を調べる。移動なら変更を移動先に反映する。判断できなければ次の「確認する」へ |
+| Regular code | Write it so that the intent of both sides holds. Example: one side renamed a function and the other added a call to it → make the added call use the new name too |
+| Additions to imports or lists | Keep both additions. Follow any ordering convention (alphabetical, etc.) |
+| Lockfiles (package-lock.json, yarn.lock, pnpm-lock.yaml, poetry.lock, Gemfile.lock, go.sum, etc.) | Do not edit by hand. Resolve the conflicts in the source file (package.json, etc.) first, take the base side's lockfile (`git checkout --theirs <lockfile>`), then regenerate it with the package manager (`npm install`, `pnpm install`, `poetry lock --no-update`, etc.) |
+| Generated files (code generation output, snapshots, etc.) | Resolve the source first, then regenerate |
+| Deleted on one side, modified on the other | Find out the intent of the deleting side (moved, or no longer needed). If moved, apply the changes at the new location. If you cannot decide, go to "When to ask the user" below |
 
-### ユーザーに確認する場合
+### When to ask the user
 
-両側の変更が意味的にぶつかっていて、どちらを残すべきかがコードやコミット履歴から判断できない箇所だけ、ユーザーに聞く。例: 同じ設定値を両側が別の値に変えた、同じ条件分岐を両側が違うロジックに書き換えた。
+Ask the user only about spots where the changes on both sides collide semantically and the code and commit history do not tell you which to keep. Examples: both sides changed the same setting to different values; both sides rewrote the same conditional branch with different logic.
 
-聞くときは、該当箇所（ファイルと行）、両側の内容と、それぞれを入れたコミットのメッセージ、選択肢（自分側／ベース側／両方を組み合わせた案）を示す。ほかの自明な箇所は先に解決しておき、聞くのは判断が必要な箇所だけにまとめる。
+When asking, show the location (file and line), the contents of both sides with the commit messages that introduced each, and the options (your side / base side / a combined proposal). Resolve the other, obvious spots first, and bring only the ones that need a decision.
 
-ユーザーが取り込みをやめたいと言ったら `git merge --abort` で元に戻す。
+If the user says they want to call off the merge, restore the original state with `git merge --abort`.
 
-## 5. 検証する
+## 5. Verify
 
 ```bash
-git diff --check                       # マーカーや空白の問題
+git diff --check                       # leftover markers and whitespace problems
 rg -n '^(<<<<<<<|=======|>>>>>>>)( |$)' $(git diff --name-only --cached; git diff --name-only)
 ```
 
-続けて、リポジトリで使われているビルド・型チェック・lint・テストのうち、**コンフリクトしたファイルに関係するもの**を実行する（README、Makefile、package.json の scripts、CI 設定から探す）。全テストが重すぎる場合は関係する範囲に絞る。
+Then run the build, type check, lint, and tests the repository uses that are **relevant to the conflicted files** (look in the README, Makefile, package.json scripts, and CI config). If the full test suite is too heavy, narrow it to the relevant scope.
 
-テストが失敗したら、今回の取り込みが原因か、ベースブランチ側ですでに失敗していたものかを切り分ける。取り込みが原因なら直す。ベース側の問題なら直さずに報告する（今回の変更の範囲外のため）。
+If a test fails, work out whether this merge caused it or whether it was already failing on the base branch. If the merge caused it, fix it. If it is a base-side problem, do not fix it and report it instead (it is outside the scope of this change).
 
-## 6. コミットして push する
+## 6. Commit and push
 
 ```bash
-git add <解決したファイル>
+git add <resolved files>
 git commit
 ```
 
-コミットメッセージの言語や形式は、ユーザーとリポジトリの規約に従う。本文には、判断が入った解決（どちらを採用したか、なぜか）を短く書く。
+Follow the user's and the repository's conventions for the commit message's language and format. In the body, briefly note the resolutions that involved a judgment call (which side was taken and why).
 
 ```bash
 git push
 ```
 
-push が拒否されたら、`git fetch` して手順 3 から繰り返す。force-push で上書きしない。拒否されたということは、他の人がその間に push したということで、上書きするとその変更が消えるため。
+If the push is rejected, run `git fetch` and repeat from step 3. Do not overwrite with a force-push. A rejection means someone else pushed in the meantime, and overwriting would erase their changes.
 
-## 7. 報告する
+## 7. Report
 
-- 取り込んだベースブランチと、作成したマージコミット
-- コンフリクトしたファイルごとの解決内容（1行ずつ）
-- ユーザーに確認して決めた箇所
-- 実行した検証とその結果（ベース側の既存の失敗があれば、それも明記する）
-- push 先
+- The base branch that was merged in, and the merge commit created
+- How each conflicted file was resolved (one line each)
+- Spots decided by confirming with the user
+- The verification that was run and its results (note any pre-existing failures on the base side too)
+- The push destination
