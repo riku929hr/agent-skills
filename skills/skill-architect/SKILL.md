@@ -1,6 +1,6 @@
 ---
 name: skill-architect
-description: Design and build an Agent Skill for a complex or high-stakes task that needs real agent design, guardrails, deterministic control flow, and tests. It uses Google ADK 2.x graph-workflow concepts as a design method only (no ADK install, no Gemini, no API keys) and produces a skill (SKILL.md, workflow.json, scripts, tests, evals) whose ordering, routing, loop bounds, and guardrails are enforced by a script instead of by the LLM. Use this for requests like "design a skill with ADK concepts", "I want a skill with guardrails", "make the skill behave deterministically", "turn this complex task into a skill", "design the agent, then make it a skill" (e.g. 「ADKベースでスキル設計」「ガードレール付きのスキルを作りたい」「決定的に動くスキルにしたい」「複雑なタスクをスキル化」「エージェント設計してスキルにして」). Do not use it for simple single-step or low-risk skills; for those, use skill-creator directly.
+description: Design and generate a deterministic Agent Skill for complex or high-risk tasks, where ordering, routing, loop bounds, and guardrails are enforced by a script instead of the LLM. Uses ADK 2.x graph-workflow concepts as a design method only. Use for requests like "design a skill with guardrails", "make the skill behave deterministically", 「ガードレール付きのスキルを作りたい」「決定的に動くスキルにしたい」. Not for simple, low-risk, single-step skills; use skill-creator for those.
 ---
 
 # skill-architect: ADK-inspired Agent Skill Maker
@@ -23,14 +23,11 @@ ADK is a design method here. Do not install ADK, call Gemini, or ask for API key
 
 ## Phase 1: Intake
 
-Interview the user to fill the brief below. Use AskUserQuestion when it is available; otherwise ask in plain text. Ask 2-4 questions at a time and infer what you can from the conversation instead of asking.
+Interview the user to fill the brief below. Use AskUserQuestion when it is available; otherwise ask in plain text. Ask 2-4 questions at a time, and do not ask for anything you can infer from the conversation.
 
-- **Goal**: what the skill achieves, in one sentence
-- **Trigger**: what requests or situations should invoke it
-- **Inputs / outputs**: what the user provides and what must come out (files, messages, state changes)
-- **Side effects**: what changes in the outside world (sends, writes, deploys, deletes) and whether each is reversible
-- **Risks and failure modes**: what could go wrong, and what the worst outcome is
-- **Success criteria**: how anyone can tell a run was correct
+- **Basics** (one line each is enough): goal, trigger, inputs/outputs, success criteria
+- **Side effects**: what changes in the outside world (sends, writes, deploys, deletes), and whether each is **reversible**
+- **Risks and failure modes**: what could go wrong, and the **worst outcome**
 - **Confirmation**: who must confirm what, and when
 - **Language**: the language the skill's users work in (e.g. `en`, `ja`). Infer it from the conversation instead of asking.
 
@@ -51,7 +48,6 @@ List the steps of the task, then classify each step with this decision rule.
 Rules of thumb:
 
 - Anything that drives routing must be an enum or a boolean in the `output_schema`, never free text.
-- Push as much as possible into `function` nodes. Every judgment you move into code is one less thing to test with an LLM.
 - Map every risk from the brief to a guard (before/after) or a human node. Read `references/guardrails.md` for the patterns. A risk with no mapping is a design gap.
 - Bound every loop: it needs a routed (conditional) edge and `max_visits` on a node in the cycle.
 - Independent steps become parallel branches; a node that needs all of them is a `join`.
@@ -82,8 +78,8 @@ Rules of thumb:
 
 Read `references/testing.md` first. Three layers, all required.
 
-1. **Unit tests** (deterministic): fill in the pytest stubs so every function node and every guard has real cases (valid input, invalid input, edge case). Run them:
-   `uv run --with pytest pytest <out_dir>/tests`
+1. **Unit tests** (deterministic): fill in the pytest stubs so every function node and every guard has real cases (valid input, invalid input, edge case). Run them with
+   `uv run --with pytest pytest <out_dir>/tests`; if `uv` is not installed, use `python3 -m pytest <out_dir>/tests`.
 2. **Static design check**: `python3 <out_dir>/scripts/flow.py validate <out_dir>/workflow.json` must report ok.
 3. **Workflow evals**: write at least 3 evals in `<out_dir>/evals/evals.json`:
    - the happy path
@@ -94,7 +90,7 @@ Read `references/testing.md` first. Three layers, all required.
 4. **Dry run** with sample inputs through `start`, `next`, and `complete`, playing the llm and human nodes yourself with realistic outputs. Then check the trajectory:
    `python3 <out_dir>/scripts/flow.py check-trace --expected expected.json --run-dir <dir>`
    Then run `python3 <out_dir>/scripts/flow.py report --run-dir <dir>` and confirm in the Guards table that every guard you expected actually ran (a `passed` or `blocked` row for each).
-   If the skill-creator skill is available, use its eval flow to run the prompts with the real skill, then run `check-trace` on each resulting run directory.
+   If the skill-creator skill is available, use its eval flow to run the prompts with the real skill, then run `check-trace` on each resulting run directory. If it is not available, do the manual dry run only, and say so in the step 5 report.
 5. **Report honestly**: which layers ran, how many tests and evals passed or failed, what was not exercised (for example, the real behavior of an llm node under the actual model), and any guard you could not test.
 
 Finish by telling the user where the skill lives and how to invoke it.
@@ -117,11 +113,14 @@ python3 scripts/flow.py report [--format markdown|html] [--out FILE]   # flowcha
 
 Exit codes: 0 ok, 1 usage or validation error, 2 output rejected (retry), 3 blocked by a guard, 4 failed.
 
-## Common mistakes
+## Gotchas
 
-- Making a node `llm` when code could do it. The LLM is the unreliable part; use it only for judgment.
-- Routing on free text. Route on an enum or a boolean in `output_schema`.
-- Putting the only protection for an irreversible step in an `instruction`. Instructions are advice; guards and human nodes are enforcement.
-- Writing a guard that passes when its input is missing. Guards must fail closed.
-- With `lang: ja`, translating `options` or enum values into Japanese. Routing identifiers stay ASCII; put the Japanese display wording in the `prompt` or `instruction`.
-- Scaffolding before the user approved the design, or reporting "tests pass" when only the stubs ran.
+- Route on an enum or a boolean in `output_schema`, never on free text.
+- Do not put the only protection for an irreversible step in an `instruction`. Instructions are advice; guards and human nodes are enforcement.
+- Guards must fail closed: a guard that passes when its input is missing is a bug.
+- With `lang: ja`, keep `options` and enum values in ASCII. They are routing identifiers; put the Japanese display wording in the `prompt` or `instruction`.
+- Guard and function scripts run with cwd = the directory containing `workflow.json`, not the user's cwd. Resolve user-relative paths against `caller_cwd` in the payload (or env `FLOW_CALLER_CWD`).
+- A failing after-guard yields `rejected` on `llm`/`human` nodes (Claude sees the reason and may resubmit up to `max_retries`; exit 2) but `blocked` on `function` nodes (exit 3). A before-guard always yields `blocked`.
+- `scaffold --force` overwrites hand-edited scripts, tests, and `SKILL.md`. Do not use it after hand-editing.
+- The generated `SKILL.md` is derived from `workflow.json`. To change an `instruction` or `prompt`, edit `workflow.json`.
+- Before reporting "tests pass", check that no stub TODO tests remain. Stubs fail on purpose (`pytest.fail`).
