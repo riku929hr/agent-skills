@@ -18,6 +18,7 @@
 | --- | --- |
 | `name` | Skill name. Also the default run directory name: `./.flow-run/<name>` (relative to the cwd of `start`) |
 | `description` | One sentence; copied into the generated `SKILL.md` overview |
+| `lang` | Optional. `en` (default) or `ja`. Language of the text that `scaffold` and `report` generate (`SKILL.md` headings and rules, stub comments, report headings). Commands, JSON keys and status values stay in English. Your own `description`, `instruction` and `prompt` text is copied as written |
 | `state` | Every key the workflow can read or write (the ADK session state) |
 | `nodes` | Map of node id to node definition. Ids match `[A-Za-z][A-Za-z0-9_]*`; `START` and `END` are reserved |
 | `edges` | Directed edges between nodes, `START`, and `END` |
@@ -227,6 +228,6 @@ A minimal two-node workflow:
 
 ## What `validate` checks
 
-Errors (exit 1): malformed fields; reserved ids; edge endpoints that do not exist; START without out-edges; nodes unreachable from START; nodes from which END is unreachable; cycles without a routed edge or without a `max_visits` node; routed out-edges without `route_by`; routes outside a declared enum or boolean; missing `instruction` / `output_key` / `output_schema` (llm), `command` (function), `prompt` / `options` (human); undeclared state keys; inputs never written before the node on any path; `side_effect` nodes without a before-guard or a human gate; joins with fewer than two incoming edges.
+Errors (exit 1): malformed fields (including a `lang` other than `en` / `ja`); reserved ids; edge endpoints that do not exist; START without out-edges; nodes unreachable from START; nodes from which END is unreachable; cycles without a routed edge or without a `max_visits` node; routed out-edges without `route_by`; routes outside a declared enum or boolean; missing `instruction` / `output_key` / `output_schema` (llm), `command` (function), `prompt` / `options` (human); undeclared state keys; inputs never written before the node on any path; `side_effect` nodes without a before-guard or a human gate; joins with fewer than two incoming edges.
 
 Warnings: enum values with no edge and no `DEFAULT`; routing on a field without an `output_schema`; text that references a state key missing from `inputs`; missing `description`.

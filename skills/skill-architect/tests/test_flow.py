@@ -755,3 +755,88 @@ def test_report_html_is_self_contained_and_escaped(ex, tmp_path):
     assert text.startswith("<!DOCTYPE html>") and "mermaid.esm.min.mjs" in text and '<pre class="mermaid">' in text
     assert "<b>x</b>" not in text and "got string" in text
     assert "flowchart TD" in text and "--&gt;" in text
+
+
+# --------------------------------------------------------------------------
+# lang (en / ja)
+# --------------------------------------------------------------------------
+
+def set_lang(path, lang):
+    wf = json.loads(path.read_text())
+    wf["lang"] = lang
+    path.write_text(json.dumps(wf, ensure_ascii=False))
+
+
+def test_validate_rejects_unknown_lang():
+    wf = base()
+    wf["lang"] = "fr"
+    errors, _ = check(wf)
+    assert has(errors, "'lang' must be one of ['en', 'ja']")
+    for lang in ("en", "ja"):
+        wf["lang"] = lang
+        assert check(wf)[0] == []
+
+
+def test_scaffold_in_japanese(tmp_path):
+    src = tmp_path / "src"
+    shutil.copytree(EXAMPLE, src)
+    set_lang(src / "workflow.json", "ja")
+    out = tmp_path / "gen"
+    code, _ = cli_json("scaffold", src / "workflow.json", out)
+    assert code == 0
+    skill = (out / "SKILL.md").read_text()
+    for heading in ("## 概要", "## ワークフロー図", "## 実行手順", "## ルール",
+                    "## 関数ノード（自動実行・操作不要）", "## ノード `classify`（llm）", "## ノード `confirm_publish`（human）"):
+        assert heading in skill
+    assert "| ノード | 目的 | 副作用 | ガード |" in skill and "| あり |" in skill and "| なし |" in skill
+    assert "## How to run" not in skill and "Never skip" not in skill
+    # commands, JSON keys and status values stay in English
+    assert "`python3 scripts/flow.py next`" in skill and "`python3 scripts/flow.py complete <node> --output '<json>'`" in skill
+    assert '`{"choice": "<option>", "comment": "<optional>"}`' in skill and "`awaiting`" in skill and "`blocked` / `failed`" in skill
+    assert "- ノードを飛ばしたり" in skill and "TODO このスキルが" in skill
+    fn = (out / "scripts/check_versions.py").read_text()
+    assert "関数ノード `check_versions`" in fn and "TODO: 実際の処理を実装し" in fn and "Resolve a user-supplied" not in fn
+    guard = (out / "guards/check_publish.py").read_text()
+    assert "ノード `publish` が使うガード" in guard and "TODO: ガードを実装する" in guard
+    assert "TODO: 有効なペイロード" in (out / "tests/test_check_publish.py").read_text()
+    assert "TODO: check_versions の実際の入出力ケース" in (out / "tests/test_check_versions.py").read_text()
+    evals = json.loads((out / "evals/evals.json").read_text())
+    assert evals["evals"][0]["prompt"].startswith("TODO 正常系。") and "repo_path" in evals["evals"][0]["prompt"]
+    compile(fn, "fn", "exec")  # the generated stubs stay valid Python
+    compile(guard, "guard", "exec")
+    compile((out / "tests/test_check_versions.py").read_text(), "t", "exec")
+
+
+def test_report_in_japanese(ex):
+    set_lang(ex.wf, "ja")
+    ex.happy()
+    text = report(ex)
+    assert text.startswith("# 実行レポート: release-notes") and "- ステータス: done" in text
+    assert "- ワークフロー: release-notes" in text and "- ステップ: 7 ノード完了" in text
+    assert "## フロー" in text and "## ガード" in text and "## タイムライン" in text
+    assert "| 連番 | ノード | フェーズ | ガード | 結果 | 所要時間(ms) | 理由 |" in text
+    assert "| publish | before | guards/check_publish.py | passed |" in text
+    assert "node_completed" in text
+    html_text = report(ex, "--format", "html")
+    assert '<html lang="ja">' in html_text and "<h2>タイムライン</h2>" in html_text and "<th>連番</th>" in html_text
+
+
+def test_report_in_japanese_on_blocked_and_empty_guards(ex):
+    set_lang(ex.wf, "ja")
+    ex.to_review(version="1.5.0")
+    ex.complete("review", {"verdict": "approve", "feedback": "ok"})
+    ex.next()
+    ex.complete("confirm_publish", {"choice": "approve"})
+    ex.next()
+    assert "- ステータス: blocked（publish）: " in report(ex)
+    ex2 = Example(ex.run_dir.parent / "second")
+    set_lang(ex2.wf, "ja")
+    ex2.start()
+    ex2.next()
+    assert "実行されたガードはありません。" in report(ex2) and "<p>実行されたガードはありません。</p>" in report(ex2, "--format", "html")
+
+
+def test_report_defaults_to_english(ex):
+    ex.happy()
+    assert '<html lang="en">' in report(ex, "--format", "html")
+    assert "## Timeline" in report(ex)

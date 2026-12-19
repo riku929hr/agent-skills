@@ -32,6 +32,9 @@ Interview the user to fill the brief below. Use AskUserQuestion when it is avail
 - **Risks and failure modes**: what could go wrong, and what the worst outcome is
 - **Success criteria**: how anyone can tell a run was correct
 - **Confirmation**: who must confirm what, and when
+- **Language**: the language the skill's users work in (e.g. `en`, `ja`). Infer it from the conversation instead of asking.
+
+Talk to the user in their language, and write the Phase 3 design presentation (node table, guardrail list, and so on) in that language too.
 
 If the task is simple and low-risk (a single step, no external side effects, nothing to bound), say so, recommend a plain skill built with skill-creator, and stop. Do not build machinery the task does not need.
 
@@ -55,7 +58,7 @@ Rules of thumb:
 
 ## Phase 3: Design
 
-1. Write `workflow.json` in a working directory. Read `references/workflow-spec.md` for the format.
+1. Write `workflow.json` in a working directory. Read `references/workflow-spec.md` for the format. If the user works in Japanese, set `"lang": "ja"` and write `description`, each llm node's `instruction`, and each human node's `prompt` in Japanese. Keep node ids, state keys, `options` values, and `output_schema` enum values in ASCII English: they are routing identifiers.
 2. Run `python3 scripts/flow.py validate workflow.json` until it reports `"ok": true`. Treat warnings as questions to answer, not noise.
 3. Run `python3 scripts/flow.py mermaid workflow.json`.
 4. Present the design to the user:
@@ -73,7 +76,7 @@ Rules of thumb:
 2. Scaffold it: `python3 scripts/flow.py scaffold workflow.json <out_dir>`. It creates `SKILL.md`, `workflow.json`, `scripts/flow.py`, stub scripts for every function node and guard, pytest stubs, and `evals/evals.json`. It never overwrites existing files unless `--force`.
 3. Implement every function-node script and guard. The protocol is JSON on stdin and JSON on stdout (guards: exit 0 to pass, nonzero with the reason on stderr to block). Make function nodes deterministic and guards fail closed.
 4. Refine each `llm` node's `instruction` in `workflow.json`: say what to look at and what each output field means. The generated `SKILL.md` is derived from `workflow.json`, so keep the two consistent. Re-run `scaffold --force` only if nobody has hand-edited the generated files.
-5. Replace the `description` placeholder in the generated `SKILL.md` with a real one: what the skill does, when to use it, and trigger phrases (add Japanese phrases if the user works in Japanese).
+5. Replace the `description` placeholder in the generated `SKILL.md` with a real one: what the skill does, when to use it, and trigger phrases. If `lang` is `ja`, write the description in Japanese and include trigger phrases in both English and Japanese.
 
 ## Phase 5: Verify
 
@@ -120,4 +123,5 @@ Exit codes: 0 ok, 1 usage or validation error, 2 output rejected (retry), 3 bloc
 - Routing on free text. Route on an enum or a boolean in `output_schema`.
 - Putting the only protection for an irreversible step in an `instruction`. Instructions are advice; guards and human nodes are enforcement.
 - Writing a guard that passes when its input is missing. Guards must fail closed.
+- With `lang: ja`, translating `options` or enum values into Japanese. Routing identifiers stay ASCII; put the Japanese display wording in the `prompt` or `instruction`.
 - Scaffolding before the user approved the design, or reporting "tests pass" when only the stubs ran.

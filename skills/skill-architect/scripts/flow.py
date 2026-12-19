@@ -270,6 +270,8 @@ def _shape_errors(wf) -> list[str]:
         return ["workflow must be a JSON object"]
     if not (isinstance(wf.get("name"), str) and wf["name"]):
         errors.append("'name' must be a non-empty string")
+    if "lang" in wf and wf["lang"] not in LANGS:
+        errors.append(f"'lang' must be one of {list(LANGS)}")
     for key, kind in (("state", dict), ("nodes", dict), ("edges", list)):
         if not isinstance(wf.get(key), kind):
             errors.append(f"'{key}' must be {'an object' if kind is dict else 'a list'}")
@@ -1046,6 +1048,205 @@ def cmd_check_trace(args) -> int:
 
 
 # --------------------------------------------------------------------------
+# text (en / ja): scaffold output and report labels. Machine output stays English.
+# --------------------------------------------------------------------------
+
+RUN_PROTOCOL = """\
+Run the workflow only through `scripts/flow.py` (paths below are relative to this skill's directory;
+use an absolute path if you run from elsewhere). The runtime decides ordering, routing, loop bounds and
+guardrails, runs the function nodes itself, and records every step in `.flow-run/{name}/trace.jsonl`
+(the run directory is created in the current directory, with a `.gitignore` containing `*` so it stays out of git).
+
+1. Start a run with the user's inputs:
+   `python3 scripts/flow.py start --input key=value [--input key=@file.json ...]`
+   (add `--reset` to discard a previous run)
+2. Ask for the next work: `python3 scripts/flow.py next`
+3. Read the `status` in the JSON it prints:
+   - `awaiting`: do every task in `tasks` (several tasks are parallel branches; any order). For an `llm`
+     task, follow its `instruction` and produce JSON that matches `output_schema`. For a `human` task,
+     ask the user the `prompt` with the given `options` and record exactly their answer as
+     `{"choice": "<option>", "comment": "<optional>"}`. Submit each result with
+     `python3 scripts/flow.py complete <node> --output '<json>'` (or `--output @file.json`), then run `next` again.
+   - `rejected` (from `complete`, exit code 2): fix the output according to `errors` and call `complete` again.
+     The number of attempts is limited (`retries_left`).
+   - `done`: summarize the final `state` for the user.
+   - `blocked` / `failed`: stop. Report `node` and `reason` to the user verbatim. Do not work around it.
+4. Repeat steps 2-3 until `done`.
+5. On `done`, `blocked` or `failed`, run `python3 scripts/flow.py report` and include its Mermaid diagram and
+   Guards table in your summary to the user. For a shareable file add `--format html --out report.html`."""
+
+RUN_PROTOCOL_JA = """\
+ワークフローは必ず `scripts/flow.py` 経由で実行する（以下のパスはこのスキルのディレクトリからの相対パス。
+別のディレクトリから実行する場合は絶対パスを使う）。ノードの順序、ルーティング、ループの上限、ガードレールは
+ランタイムが決める。関数ノードもランタイムが自ら実行し、すべてのステップを `.flow-run/{name}/trace.jsonl` に記録する
+（実行ディレクトリはカレントディレクトリに作られ、git の管理対象外になるよう `*` を書いた `.gitignore` が置かれる）。
+ユーザーへの報告や要約は日本語で行う。
+
+1. ユーザーの入力を渡して実行を開始する。
+   `python3 scripts/flow.py start --input key=value [--input key=@file.json ...]`
+   （前回の実行を破棄するには `--reset` を付ける）
+2. 次の作業を取得する: `python3 scripts/flow.py next`
+3. 出力された JSON の `status` を読む。
+   - `awaiting`: `tasks` のすべてのタスクを行う（複数のタスクは並列ブランチであり、順不同でよい）。`llm`
+     タスクは `instruction` に従い、`output_schema` に一致する JSON を作る。`human` タスクは `prompt` を
+     `options` とともにユーザーに尋ね、回答をそのまま
+     `{"choice": "<option>", "comment": "<optional>"}` の形で記録する。各結果は
+     `python3 scripts/flow.py complete <node> --output '<json>'`（または `--output @file.json`）で提出し、再び `next` を実行する。
+   - `rejected`（`complete` が返す。終了コード 2）: `errors` に従って出力を直し、もう一度 `complete` を呼ぶ。
+     試行回数には上限がある（`retries_left`）。
+   - `done`: 最終的な `state` をユーザーに要約する。
+   - `blocked` / `failed`: 停止する。`node` と `reason` をそのままユーザーに報告する。回避策は取らない。
+4. `done` になるまで手順 2〜3 を繰り返す。
+5. `done`、`blocked`、`failed` のいずれかになったら `python3 scripts/flow.py report` を実行し、その Mermaid 図と
+   ガードの表をユーザーへの要約に含める。共有用のファイルが必要なら `--format html --out report.html` を付ける。"""
+
+RULES = """\
+- Never skip, reorder, or invent nodes, and never decide routing yourself. The runtime does that.
+- Never edit files in `.flow-run/` by hand, and never run function nodes or guards manually to fake a result.
+- Never fabricate the output of a function node. They run inside `next`.
+- Never answer a `human` task on the user's behalf.
+- Keep `llm` outputs minimal: exactly the fields in `output_schema`, nothing extra.
+- On `blocked` or `failed`, report to the user and stop."""
+
+RULES_JA = """\
+- ノードを飛ばしたり、並べ替えたり、作り足したりしない。ルーティングを自分で決めない。それはランタイムの役割である。
+- `.flow-run/` 内のファイルを手で編集しない。関数ノードやガードを手動で実行して結果を偽装しない。
+- 関数ノードの出力を捏造しない。関数ノードは `next` の中で実行される。
+- `human` タスクにユーザーの代わりに答えない。
+- `llm` の出力は最小限にする。`output_schema` にあるフィールドだけを返し、余計なものは付けない。
+- `blocked` または `failed` になったら、ユーザーに報告して停止する。"""
+
+LANGS = ("en", "ja")
+
+MESSAGES: dict[str, dict] = {
+    "en": {
+        "run_protocol": RUN_PROTOCOL,
+        "rules": RULES,
+        "description_todo": "TODO write a description that says what this skill does, when to use it, "
+                            "and the trigger phrases (include Japanese phrases if relevant).",
+        "overview": "Overview",
+        "intro": "This skill is a deterministic workflow (an ADK 2.x style graph). `scripts/flow.py` runs it; "
+                 "you only handle the `llm` and `human` nodes it hands you.\n",
+        "diagram": "Workflow diagram",
+        "how_to_run": "How to run",
+        "rules_heading": "Rules",
+        "functions_heading": "Function nodes (run automatically, nothing to do)",
+        "function_columns": ["Node", "Purpose", "Side effect", "Guards"],
+        "yes": "yes",
+        "no": "no",
+        "node_heading": "Node `{nid}` ({type})",
+        "inputs": "Inputs: ",
+        "instruction": "Instruction (the task from `next` carries the interpolated version):",
+        "ask": "Ask the user: ",
+        "options": "Options: ",
+        "routing": "Routing is decided by the runtime from `{field}`.",
+        "output_schema": "Output schema:",
+        "fn_doc_head": "Function node `{node}`: {desc}",
+        "fn_doc_body": '''stdin:  JSON {"node": ..., "inputs": {...}, "caller_cwd": "<absolute dir where the user started the run>"}
+        (cwd of this script is the workflow.json directory; env FLOW_CALLER_CWD and FLOW_RUN_DIR are also set)
+stdout: JSON that matches the node's output_schema in workflow.json
+Must be deterministic for the same inputs. A nonzero exit marks the node as failed.''',
+        "fn_resolve_doc": "Resolve a user-supplied relative path against where the user started the run.",
+        "fn_resolve_comment": "an absolute `path` stays absolute",
+        "fn_todo": "TODO: implement the real logic and remove PLACEHOLDER.",
+        "fn_example": "e.g. repo = resolve(inputs[\"repo_path\"], caller_cwd)",
+        "guard_doc_head": "Guard used by node `{node}`.",
+        "guard_doc_body": '''stdin:  JSON {"node", "phase": "before"|"after", "inputs", "output" (after only), "state", "caller_cwd"}
+        ("caller_cwd" is the absolute dir where the user started the run; resolve relative paths against it.
+        The script's own cwd is the workflow.json directory.)
+exit 0 = pass; nonzero = block, with the reason printed to stderr.''',
+        "guard_check_doc": "Return a reason string to block, or None to pass.",
+        "guard_todo": "TODO: implement the guard. Fail closed: block when the input is missing or malformed.",
+        "test_known": "TODO: add real input/output cases for {node}",
+        "test_valid": "TODO: a valid payload must exit 0 ({path})",
+        "test_invalid": "TODO: an invalid payload must exit nonzero with a reason on stderr ({path})",
+        "eval_happy": "TODO happy path. Provide: {initial}",
+        "eval_block": "TODO guard block or human rejection",
+        "eval_loop": "TODO loop (revise) or edge case",
+        "report_title": "Run report: {name}",
+        "report_workflow": "Workflow",
+        "report_status": "Status",
+        "report_started": "Started",
+        "report_last_event": "Last event",
+        "report_steps": "Steps",
+        "report_steps_value": "{n} nodes completed",
+        "report_status_at": "{status} at {node}: {reason}",
+        "report_status_plain": "{status}: {reason}",
+        "report_flow": "Flow",
+        "report_guards": "Guards",
+        "report_timeline": "Timeline",
+        "report_no_guard": "No guard ran.",
+        "guard_columns": ["seq", "node", "phase", "guard", "result", "duration_ms", "reason"],
+        "timeline_columns": ["seq", "time", "event", "node", "detail"],
+    },
+    "ja": {
+        "run_protocol": RUN_PROTOCOL_JA,
+        "rules": RULES_JA,
+        "description_todo": "TODO このスキルが何をするか、いつ使うか、トリガーとなる語句（日本語の語句を含める）を説明する description を書く",
+        "overview": "概要",
+        "intro": "このスキルは決定論的なワークフロー（ADK 2.x 形式のグラフ）である。実行は `scripts/flow.py` が行い、"
+                 "Claude は渡された `llm` ノードと `human` ノードだけを扱う。\n",
+        "diagram": "ワークフロー図",
+        "how_to_run": "実行手順",
+        "rules_heading": "ルール",
+        "functions_heading": "関数ノード（自動実行・操作不要）",
+        "function_columns": ["ノード", "目的", "副作用", "ガード"],
+        "yes": "あり",
+        "no": "なし",
+        "node_heading": "ノード `{nid}`（{type}）",
+        "inputs": "入力: ",
+        "instruction": "指示（`next` が返すタスクには変数展開後の指示が入る）:",
+        "ask": "ユーザーへの質問: ",
+        "options": "選択肢: ",
+        "routing": "ルーティングはランタイムが `{field}` から決める。",
+        "output_schema": "出力スキーマ:",
+        "fn_doc_head": "関数ノード `{node}`: {desc}",
+        "fn_doc_body": '''stdin:  JSON {"node": ..., "inputs": {...}, "caller_cwd": "<ユーザーが実行を開始した絶対パスのディレクトリ>"}
+        （このスクリプトの cwd は workflow.json のあるディレクトリ。環境変数 FLOW_CALLER_CWD と FLOW_RUN_DIR も設定される）
+stdout: workflow.json のこのノードの output_schema に一致する JSON
+同じ入力に対しては常に同じ結果を返すこと（決定論的）。終了コードが 0 以外ならノードは failed になる。''',
+        "fn_resolve_doc": "ユーザーが指定した相対パスを、ユーザーが実行を開始したディレクトリ基準で解決する。",
+        "fn_resolve_comment": "`path` が絶対パスならそのまま使われる",
+        "fn_todo": "TODO: 実際の処理を実装し、PLACEHOLDER を削除する。",
+        "fn_example": "例: repo = resolve(inputs[\"repo_path\"], caller_cwd)",
+        "guard_doc_head": "ノード `{node}` が使うガード。",
+        "guard_doc_body": '''stdin:  JSON {"node", "phase": "before"|"after", "inputs", "output" (after のみ), "state", "caller_cwd"}
+        ("caller_cwd" はユーザーが実行を開始した絶対パスのディレクトリ。相対パスはこれを基準に解決する。
+        このスクリプト自身の cwd は workflow.json のあるディレクトリ)
+終了コード 0 = 通過、0 以外 = ブロック（理由は stderr に出力する）。''',
+        "guard_check_doc": "ブロックする場合は理由の文字列を、通過させる場合は None を返す。",
+        "guard_todo": "TODO: ガードを実装する。fail closed にする（入力が無い・不正な場合はブロックする）。",
+        "test_known": "TODO: {node} の実際の入出力ケースを追加する",
+        "test_valid": "TODO: 有効なペイロードは終了コード 0 になること（{path}）",
+        "test_invalid": "TODO: 無効なペイロードは 0 以外で終了し、stderr に理由を出すこと（{path}）",
+        "eval_happy": "TODO 正常系。次を与える: {initial}",
+        "eval_block": "TODO ガードによるブロック、または人間による差し戻し",
+        "eval_loop": "TODO ループ（修正）またはエッジケース",
+        "report_title": "実行レポート: {name}",
+        "report_workflow": "ワークフロー",
+        "report_status": "ステータス",
+        "report_started": "開始",
+        "report_last_event": "最終イベント",
+        "report_steps": "ステップ",
+        "report_steps_value": "{n} ノード完了",
+        "report_status_at": "{status}（{node}）: {reason}",
+        "report_status_plain": "{status}: {reason}",
+        "report_flow": "フロー",
+        "report_guards": "ガード",
+        "report_timeline": "タイムライン",
+        "report_no_guard": "実行されたガードはありません。",
+        "guard_columns": ["連番", "ノード", "フェーズ", "ガード", "結果", "所要時間(ms)", "理由"],
+        "timeline_columns": ["連番", "時刻", "イベント", "ノード", "詳細"],
+    },
+}
+
+
+def texts(wf: dict) -> dict:
+    """The message table for the workflow's `lang` (default: en)."""
+    return MESSAGES[wf.get("lang", "en")]
+
+
+# --------------------------------------------------------------------------
 # report
 # --------------------------------------------------------------------------
 
@@ -1096,24 +1297,24 @@ def build_report(run: Run) -> dict:
     """Everything a report shows, as plain text: header pairs, Mermaid source and table rows."""
     events = read_trace(run)
     st = run.st
+    t = texts(run.wf)
     status = st["status"]
     if status in ("blocked", "failed"):
-        status += f" at {st['node']}: {st['reason']}" if st["node"] else f": {st['reason']}"
+        key = "report_status_at" if st["node"] else "report_status_plain"
+        status = t[key].format(status=status, node=st["node"], reason=st["reason"])
+    steps = t["report_steps_value"].format(n=sum(e["event"] == "node_completed" for e in events))
     return {
-        "title": f"Run report: {run.wf['name']}",
-        "header": [("Workflow", run.wf["name"]), ("Status", status), ("Started", events[0]["ts"]),
-                   ("Last event", events[-1]["ts"]),
-                   ("Steps", f"{sum(e['event'] == 'node_completed' for e in events)} nodes completed")],
+        "lang": run.wf.get("lang", "en"),
+        "title": t["report_title"].format(name=run.wf["name"]),
+        "header": [(t["report_workflow"], run.wf["name"]), (t["report_status"], status),
+                   (t["report_started"], events[0]["ts"]), (t["report_last_event"], events[-1]["ts"]),
+                   (t["report_steps"], steps)],
         "mermaid": render_mermaid(run.wf, run_overlay(run.wf, events, st)),
         "guards": [[e["seq"], e["node"], e["phase"], e["guard"], e["event"].removeprefix("guard_"),
                     e["duration_ms"], e.get("reason", "")]
                    for e in events if e["event"] in ("guard_passed", "guard_blocked")],
         "timeline": [[e["seq"], clock(e["ts"]), e["event"], e.get("node", ""), event_detail(e)] for e in events],
     }
-
-
-GUARD_COLUMNS = ["seq", "node", "phase", "guard", "result", "duration_ms", "reason"]
-TIMELINE_COLUMNS = ["seq", "time", "event", "node", "detail"]
 
 
 def _md_table(columns: list[str], rows: list[list]) -> str:
@@ -1124,12 +1325,13 @@ def _md_table(columns: list[str], rows: list[list]) -> str:
 
 
 def render_report_markdown(report: dict) -> str:
-    guards = _md_table(GUARD_COLUMNS, report["guards"]) if report["guards"] else "No guard ran."
+    t = MESSAGES[report["lang"]]
+    guards = _md_table(t["guard_columns"], report["guards"]) if report["guards"] else t["report_no_guard"]
     return "\n".join([
         f"# {report['title']}", "", *(f"- {k}: {v}" for k, v in report["header"]), "",
-        "## Flow", "", "```mermaid", report["mermaid"], "```", "",
-        "## Guards", "", guards, "",
-        "## Timeline", "", _md_table(TIMELINE_COLUMNS, report["timeline"]), ""])
+        f"## {t['report_flow']}", "", "```mermaid", report["mermaid"], "```", "",
+        f"## {t['report_guards']}", "", guards, "",
+        f"## {t['report_timeline']}", "", _md_table(t["timeline_columns"], report["timeline"]), ""])
 
 
 REPORT_CSS = """\
@@ -1148,10 +1350,12 @@ def _html_table(columns: list[str], rows: list[list]) -> str:
 
 def render_report_html(report: dict) -> str:
     esc = html.escape
-    guards = _html_table(GUARD_COLUMNS, report["guards"]) if report["guards"] else "<p>No guard ran.</p>"
+    t = MESSAGES[report["lang"]]
+    guards = (_html_table(t["guard_columns"], report["guards"]) if report["guards"]
+              else f"<p>{esc(t['report_no_guard'])}</p>")
     header = "".join(f"<li>{esc(k)}: {esc(v)}</li>" for k, v in report["header"])
     return f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="{report['lang']}">
 <head>
 <meta charset="utf-8">
 <title>{esc(report['title'])}</title>
@@ -1161,15 +1365,15 @@ def render_report_html(report: dict) -> str:
 <body>
 <h1>{esc(report['title'])}</h1>
 <ul>{header}</ul>
-<h2>Flow</h2>
+<h2>{esc(t['report_flow'])}</h2>
 <pre class="mermaid">
 {esc(report['mermaid'])}
 </pre>
 <script type="module">import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs"; mermaid.initialize({{startOnLoad:true}});</script>
-<h2>Guards</h2>
+<h2>{esc(t['report_guards'])}</h2>
 {guards}
-<h2>Timeline</h2>
-{_html_table(TIMELINE_COLUMNS, report['timeline'])}
+<h2>{esc(t['report_timeline'])}</h2>
+{_html_table(t['timeline_columns'], report['timeline'])}
 </body>
 </html>
 """
@@ -1189,39 +1393,6 @@ def cmd_report(args) -> int:
 # --------------------------------------------------------------------------
 # scaffold
 # --------------------------------------------------------------------------
-
-RUN_PROTOCOL = """\
-Run the workflow only through `scripts/flow.py` (paths below are relative to this skill's directory;
-use an absolute path if you run from elsewhere). The runtime decides ordering, routing, loop bounds and
-guardrails, runs the function nodes itself, and records every step in `.flow-run/{name}/trace.jsonl`
-(the run directory is created in the current directory, with a `.gitignore` containing `*` so it stays out of git).
-
-1. Start a run with the user's inputs:
-   `python3 scripts/flow.py start --input key=value [--input key=@file.json ...]`
-   (add `--reset` to discard a previous run)
-2. Ask for the next work: `python3 scripts/flow.py next`
-3. Read the `status` in the JSON it prints:
-   - `awaiting`: do every task in `tasks` (several tasks are parallel branches; any order). For an `llm`
-     task, follow its `instruction` and produce JSON that matches `output_schema`. For a `human` task,
-     ask the user the `prompt` with the given `options` and record exactly their answer as
-     `{"choice": "<option>", "comment": "<optional>"}`. Submit each result with
-     `python3 scripts/flow.py complete <node> --output '<json>'` (or `--output @file.json`), then run `next` again.
-   - `rejected` (from `complete`, exit code 2): fix the output according to `errors` and call `complete` again.
-     The number of attempts is limited (`retries_left`).
-   - `done`: summarize the final `state` for the user.
-   - `blocked` / `failed`: stop. Report `node` and `reason` to the user verbatim. Do not work around it.
-4. Repeat steps 2-3 until `done`.
-5. On `done`, `blocked` or `failed`, run `python3 scripts/flow.py report` and include its Mermaid diagram and
-   Guards table in your summary to the user. For a shareable file add `--format html --out report.html`."""
-
-RULES = """\
-- Never skip, reorder, or invent nodes, and never decide routing yourself. The runtime does that.
-- Never edit files in `.flow-run/` by hand, and never run function nodes or guards manually to fake a result.
-- Never fabricate the output of a function node. They run inside `next`.
-- Never answer a `human` task on the user's behalf.
-- Keep `llm` outputs minimal: exactly the fields in `output_schema`, nothing extra.
-- On `blocked` or `failed`, report to the user and stop."""
-
 
 def command_script(cmd: list[str]) -> str | None:
     """Relative path of the .py file a command runs, if it is a local Python script."""
@@ -1248,15 +1419,12 @@ def _script_jobs(wf: dict) -> list[dict]:
     return list(jobs.values())
 
 
-def render_function_stub(job: dict, node: dict) -> str:
+def render_function_stub(job: dict, node: dict, t: dict) -> str:
     placeholder = repr(json.dumps(skeleton(node.get("output_schema", {})), ensure_ascii=False))
     return f'''#!/usr/bin/env python3
-"""Function node `{job['node']}`: {job['desc']}
+"""{t['fn_doc_head'].format(node=job['node'], desc=job['desc'])}
 
-stdin:  JSON {{"node": ..., "inputs": {{...}}, "caller_cwd": "<absolute dir where the user started the run>"}}
-        (cwd of this script is the workflow.json directory; env FLOW_CALLER_CWD and FLOW_RUN_DIR are also set)
-stdout: JSON that matches the node's output_schema in workflow.json
-Must be deterministic for the same inputs. A nonzero exit marks the node as failed.
+{t['fn_doc_body']}
 """
 import json
 import sys
@@ -1266,13 +1434,13 @@ PLACEHOLDER = json.loads({placeholder})
 
 
 def resolve(path: str, caller_cwd: str) -> Path:
-    """Resolve a user-supplied relative path against where the user started the run."""
-    return Path(caller_cwd) / path  # an absolute `path` stays absolute
+    """{t['fn_resolve_doc']}"""
+    return Path(caller_cwd) / path  # {t['fn_resolve_comment']}
 
 
 def run(inputs: dict, caller_cwd: str):
-    # TODO: implement the real logic and remove PLACEHOLDER.
-    # e.g. repo = resolve(inputs["repo_path"], caller_cwd)
+    # {t['fn_todo']}
+    # {t['fn_example']}
     return PLACEHOLDER
 
 
@@ -1282,22 +1450,19 @@ if __name__ == "__main__":
 '''
 
 
-def render_guard_stub(job: dict) -> str:
+def render_guard_stub(job: dict, t: dict) -> str:
     return f'''#!/usr/bin/env python3
-"""Guard used by node `{job['node']}`.
+"""{t['guard_doc_head'].format(node=job['node'])}
 
-stdin:  JSON {{"node", "phase": "before"|"after", "inputs", "output" (after only), "state", "caller_cwd"}}
-        ("caller_cwd" is the absolute dir where the user started the run; resolve relative paths against it.
-        The script's own cwd is the workflow.json directory.)
-exit 0 = pass; nonzero = block, with the reason printed to stderr.
+{t['guard_doc_body']}
 """
 import json
 import sys
 
 
 def check(request: dict):
-    """Return a reason string to block, or None to pass."""
-    # TODO: implement the guard. Fail closed: block when the input is missing or malformed.
+    """{t['guard_check_doc']}"""
+    # {t['guard_todo']}
     return None
 
 
@@ -1309,7 +1474,7 @@ if __name__ == "__main__":
 '''
 
 
-def render_test_stub(job: dict, node: dict) -> str:
+def render_test_stub(job: dict, node: dict, t: dict) -> str:
     head = f'''import json
 import subprocess
 import sys
@@ -1341,14 +1506,14 @@ def test_output_matches_schema():
 
 
 def test_known_input_gives_expected_output():
-    pytest.fail("TODO: add real input/output cases for {job['node']}")
+    pytest.fail("{t['test_known'].format(node=job['node'])}")
 '''
     return head + f'''def test_passes_on_valid_input():
-    pytest.fail("TODO: a valid payload must exit 0 ({job['path']})")
+    pytest.fail("{t['test_valid'].format(path=job['path'])}")
 
 
 def test_blocks_on_invalid_input():
-    pytest.fail("TODO: an invalid payload must exit nonzero with a reason on stderr ({job['path']})")
+    pytest.fail("{t['test_invalid'].format(path=job['path'])}")
 '''
 
 
@@ -1357,36 +1522,36 @@ def _schema_block(schema) -> str:
 
 
 def render_skill_md(wf: dict) -> str:
-    out = [f"---\nname: {wf['name']}\ndescription: TODO write a description that says what this skill does, "
-           "when to use it, and the trigger phrases (include Japanese phrases if relevant).\n---\n",
-           f"# {wf['name']}\n", "## Overview\n", wf.get("description") or "TODO", "",
-           "This skill is a deterministic workflow (an ADK 2.x style graph). `scripts/flow.py` runs it; "
-           "you only handle the `llm` and `human` nodes it hands you.\n",
-           "## Workflow diagram\n", "```mermaid", render_mermaid(wf), "```\n",
-           "## How to run\n", RUN_PROTOCOL.replace("{name}", wf["name"]), "",
-           "## Rules\n", RULES, ""]
+    t = texts(wf)
+    out = [f"---\nname: {wf['name']}\ndescription: {t['description_todo']}\n---\n",
+           f"# {wf['name']}\n", f"## {t['overview']}\n", wf.get("description") or "TODO", "", t["intro"],
+           f"## {t['diagram']}\n", "```mermaid", render_mermaid(wf), "```\n",
+           f"## {t['how_to_run']}\n", t["run_protocol"].replace("{name}", wf["name"]), "",
+           f"## {t['rules_heading']}\n", t["rules"], ""]
     functions = [(n, d) for n, d in wf["nodes"].items() if d["type"] == "function"]
     if functions:
-        out += ["## Function nodes (run automatically, nothing to do)\n", "| Node | Purpose | Side effect | Guards |", "| --- | --- | --- | --- |"]
+        columns = t["function_columns"]
+        out += [f"## {t['functions_heading']}\n", f"| {' | '.join(columns)} |", f"|{' --- |' * len(columns)}"]
         for nid, node in functions:
             g = node.get("guards", {})
             guards = "; ".join(f"{p}: {' '.join(c)}" for p in ("before", "after") for c in g.get(p, [])) or "-"
-            out.append(f"| `{nid}` | {node.get('description', '')} | {'yes' if node.get('side_effect') else 'no'} | {guards} |")
+            side_effect = t["yes"] if node.get("side_effect") else t["no"]
+            out.append(f"| `{nid}` | {node.get('description', '')} | {side_effect} | {guards} |")
         out.append("")
     for nid, node in wf["nodes"].items():
         if node["type"] == "function":
             continue
-        out += [f"## Node `{nid}` ({node['type']})\n", node.get("description", ""), ""]
+        out += [f"## {t['node_heading'].format(nid=nid, type=node['type'])}\n", node.get("description", ""), ""]
         if node.get("inputs"):
-            out += [f"Inputs: {', '.join(f'`{k}`' for k in node['inputs'])}", ""]
+            out += [f"{t['inputs']}{', '.join(f'`{k}`' for k in node['inputs'])}", ""]
         if node["type"] == "llm":
-            out += ["Instruction (the task from `next` carries the interpolated version):", "", f"> {node['instruction']}", ""]
+            out += [t["instruction"], "", f"> {node['instruction']}", ""]
         else:
-            out += [f"Ask the user: {node['prompt']}", "", f"Options: {', '.join(f'`{o}`' for o in node['options'])}", ""]
+            out += [f"{t['ask']}{node['prompt']}", "", f"{t['options']}{', '.join(f'`{o}`' for o in node['options'])}", ""]
         field = route_field(node)
         if field:
-            out += [f"Routing is decided by the runtime from `{field}`.", ""]
-        out += ["Output schema:", "", _schema_block(effective_schema(node)), ""]
+            out += [t["routing"].format(field=field), ""]
+        out += [t["output_schema"], "", _schema_block(effective_schema(node)), ""]
     return "\n".join(out).rstrip() + "\n"
 
 
@@ -1400,14 +1565,15 @@ def render_evals(wf: dict) -> dict:
                 order.append(m)
                 queue.append(m)
     initial = [k for k, s in wf["state"].items() if s.get("initial")]
+    t = texts(wf)
     return {"skill_name": wf["name"], "evals": [
-        {"id": 1, "prompt": f"TODO happy path. Provide: {', '.join(initial)}", "expected_output": "TODO",
+        {"id": 1, "prompt": t["eval_happy"].format(initial=", ".join(initial)), "expected_output": "TODO",
          "files": [], "expectations": ["TODO"],
          "trajectory": {"nodes": order, "match": "IN_ORDER"}, "final_state": {}},
-        {"id": 2, "prompt": "TODO guard block or human rejection", "expected_output": "TODO",
+        {"id": 2, "prompt": t["eval_block"], "expected_output": "TODO",
          "files": [], "expectations": ["TODO"],
          "trajectory": {"nodes": [], "match": "IN_ORDER"}, "final_state": {}},
-        {"id": 3, "prompt": "TODO loop (revise) or edge case", "expected_output": "TODO",
+        {"id": 3, "prompt": t["eval_loop"], "expected_output": "TODO",
          "files": [], "expectations": ["TODO"],
          "trajectory": {"nodes": [], "match": "EXACT"}, "final_state": {}},
     ]}
@@ -1441,15 +1607,16 @@ def cmd_scaffold(args) -> int:
     put("SKILL.md", render_skill_md(wf))
     put("workflow.json", source=src)
     put("scripts/flow.py", source=Path(__file__), executable=True)
+    t = texts(wf)
     used_tests: set[str] = set()
     for job in _script_jobs(wf):
         node = wf["nodes"][job["node"]]
-        text = render_function_stub(job, node) if job["kind"] == "function" else render_guard_stub(job)
+        text = render_function_stub(job, node, t) if job["kind"] == "function" else render_guard_stub(job, t)
         put(job["path"], text, executable=True)
         stem = Path(job["path"]).stem
         test_name = f"tests/test_{stem}.py" if stem not in used_tests else f"tests/test_{job['kind']}_{stem}.py"
         used_tests.add(stem)
-        put(test_name, render_test_stub(job, node))
+        put(test_name, render_test_stub(job, node, t))
     put("evals/evals.json", json.dumps(render_evals(wf), ensure_ascii=False, indent=2) + "\n")
     emit({"ok": True, "out_dir": str(out), "created": created, "skipped": skipped})
     return EXIT_OK
