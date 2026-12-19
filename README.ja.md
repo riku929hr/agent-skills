@@ -22,11 +22,29 @@ skills/
 
 ## 使い方
 
-使いたいスキルのディレクトリを `~/.claude/skills/` に配置（またはシンボリックリンク）する。
+[`npx skills`](https://github.com/vercel-labs/skills) または [`gh skill`](https://cli.github.com/manual/gh_skill)（GitHub CLI、プレビュー機能）でインストールする。
+
+### npx skills
 
 ```sh
-ln -s "$(pwd)/skills/pbcopy" ~/.claude/skills/pbcopy
-ln -s "$(pwd)/skills/resolve-conflict" ~/.claude/skills/resolve-conflict
+# 対話的にスキルを選ぶ
+npx skills add riku929hr/agent-skills
+
+# Claude Code 向けに特定のスキルをグローバルにインストール
+npx skills add riku929hr/agent-skills -g -a claude-code -s pbcopy -s resolve-conflict
+```
+
+### gh skill
+
+```sh
+# 対話的にスキルを選ぶ
+gh skill install riku929hr/agent-skills
+
+# Claude Code 向けに特定のスキルをユーザースコープにインストール
+gh skill install riku929hr/agent-skills pbcopy --agent claude-code --scope user
+
+# すべてのスキルをインストール
+gh skill install riku929hr/agent-skills --all --agent claude-code --scope user
 ```
 
 各スキルは `SKILL.md` の `description` に書かれた依頼内容に当てはまると自動で呼び出される。
