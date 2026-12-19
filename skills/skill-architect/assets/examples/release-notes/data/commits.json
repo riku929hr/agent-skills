@@ -1,0 +1,8 @@
+{
+  "previous_version": "1.4.0",
+  "items": [
+    {"sha": "a1b2c3d", "subject": "feat: add export command"},
+    {"sha": "e4f5a6b", "subject": "fix: handle empty config file"},
+    {"sha": "c7d8e9f", "subject": "feat!: rename --out to --output (BREAKING)"}
+  ]
+}

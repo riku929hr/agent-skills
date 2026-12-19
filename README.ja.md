@@ -10,6 +10,27 @@ Claude Code などのエージェント向けに作成した自作スキル集�
 | --- | --- |
 | [pbcopy](skills/pbcopy/SKILL.md) | 直前の出力のうち、ユーザーが貼り付けたい部分（コマンド、コードブロック、PR/MR 本文の下書きなど）を見極めて macOS のクリップボードにコピーする |
 | [resolve-conflict](skills/resolve-conflict/SKILL.md) | 作業ブランチにベースブランチを merge で取り込み、コンフリクトを解決・検証して push する（force-push はしない） |
+| [skill-architect](skills/skill-architect/SKILL.md) | **ADK-inspired Agent Skill Maker。** 複雑・高リスクなタスクを、Google ADK 2.x のグラフワークフローの考え方を設計手法として使い、決定的な制御フローを持つスキルに落とし込む（ADK のインストールは不要）。SKILL.md・workflow.json・スクリプト・テスト・evals を生成する |
+
+## skill-architect: ADK-inspired Agent Skill Maker
+
+複雑なフロー、ガードレール、人による承認、テストが必要なタスクは、きちんとエージェントとして設計する必要がある。`skill-architect` は Google ADK 2.x の概念（グラフワークフロー、コールバック、セッション状態、trajectory 評価）を設計手法として借り、タスクを、制御フローを LLM ではなくスクリプトで強制するスキルに落とし込む。ADK のインストール、Gemini、API キーは不要。
+
+| ADK の概念 | 生成されるスキルでの対応 |
+| --- | --- |
+| Graph Workflow（nodes / edges / routes） | `workflow.json`。`scripts/flow.py` が実行する |
+| output_schema を持つ LlmAgent | `llm` ノード（Claude）。JSON スキーマで検証する |
+| FunctionTool | `function` ノード（スクリプトをランタイムが実行する） |
+| Callbacks / Plugins | `before` / `after` のガード（判定できないときは止める＝fail closed） |
+| ツール確認（HITL） | `human` ノード |
+| Session state | `.flow-run/` の実行状態 |
+| `adk eval` の trajectory（EXACT / IN_ORDER / ANY_ORDER） | `flow.py check-trace` と `trace.jsonl` |
+
+流れは、Intake → Decompose → Design（検証と Mermaid 図、ユーザーの承認） → Build（雛形生成） → Verify（単体テスト、evals、トレース）の順。
+
+詳細は [adk-mapping.md](skills/skill-architect/references/adk-mapping.md)、例は [release-notes](skills/skill-architect/assets/examples/release-notes/) を参照。
+
+設計の考え方は [Google Agent Development Kit (ADK)](https://github.com/google/adk-python)（Apache-2.0）を参考にしている。このリポジトリに ADK のコードは含まれておらず、Google とは関係がなく、Google が承認したものでもない。
 
 ## ディレクトリ構成
 
@@ -17,7 +38,8 @@ Claude Code などのエージェント向けに作成した自作スキル集�
 skills/
 └── <skill-name>/
     ├── SKILL.md      # スキル定義（frontmatter の name / description と手順）
-    └── scripts/      # 必要に応じて置く補助スクリプト
+    ├── scripts/      # 必要に応じて置く補助スクリプト
+    └── ...           # 必要に応じて references/・tests/・assets/ など（例: skill-architect）
 ```
 
 ## 使い方
@@ -27,6 +49,7 @@ skills/
 ```sh
 ln -s "$(pwd)/skills/pbcopy" ~/.claude/skills/pbcopy
 ln -s "$(pwd)/skills/resolve-conflict" ~/.claude/skills/resolve-conflict
+ln -s "$(pwd)/skills/skill-architect" ~/.claude/skills/skill-architect
 ```
 
 各スキルは `SKILL.md` の `description` に書かれた依頼内容に当てはまると自動で呼び出される。
@@ -35,3 +58,8 @@ ln -s "$(pwd)/skills/resolve-conflict" ~/.claude/skills/resolve-conflict
 
 - pbcopy: macOS（`pbcopy` コマンドが必要）
 - resolve-conflict: git リポジトリ上で使用
+- skill-architect: Python 3.10 以上（標準ライブラリのみ）。テストの実行には [uv](https://docs.astral.sh/uv/) が必要: `uv run --with pytest pytest skills/skill-architect/tests`
+
+## ライセンス
+
+[MIT](LICENSE)

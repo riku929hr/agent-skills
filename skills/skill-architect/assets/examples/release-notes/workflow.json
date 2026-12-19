@@ -1,0 +1,114 @@
+{
+  "name": "release-notes",
+  "description": "Turn the commits since the last release into reviewed release notes, and publish them only after a human approves.",
+  "state": {
+    "repo_path": {"description": "Path of the repository to release", "initial": true, "schema": {"type": "string", "minLength": 1}},
+    "version": {"description": "Version being released, e.g. 2.0.0", "initial": true, "schema": {"type": "string", "minLength": 1}},
+    "commits": {
+      "description": "Commits since the previous release",
+      "schema": {"type": "object", "required": ["previous_version", "count", "items"], "properties": {
+        "previous_version": {"type": "string"},
+        "count": {"type": "integer", "minimum": 0},
+        "items": {"type": "array", "items": {"type": "object", "required": ["sha", "subject"], "properties": {"sha": {"type": "string"}, "subject": {"type": "string"}}}}
+      }}
+    },
+    "classification": {"description": "Whether the release contains breaking changes", "schema": {"type": "object"}},
+    "version_check": {"description": "Result of the semver bump check", "schema": {"type": "object"}},
+    "draft": {"description": "Current release notes draft", "schema": {"type": "object"}},
+    "review": {"description": "Reviewer verdict on the draft", "schema": {"type": "object"}},
+    "confirmation": {"description": "Human decision on publishing", "schema": {"type": "object"}},
+    "publication": {"description": "Result of publishing", "schema": {"type": "object"}}
+  },
+  "nodes": {
+    "gather_commits": {
+      "type": "function",
+      "description": "Collect commits since the previous release (fake: reads data/commits.json).",
+      "inputs": ["repo_path"],
+      "output_key": "commits",
+      "output_schema": {"type": "object", "required": ["previous_version", "count", "items"], "properties": {
+        "previous_version": {"type": "string"},
+        "count": {"type": "integer", "minimum": 0},
+        "items": {"type": "array"}
+      }},
+      "command": ["python3", "scripts/gather_commits.py"]
+    },
+    "classify": {
+      "type": "llm",
+      "description": "Decide whether any commit is a breaking change.",
+      "inputs": ["commits", "version"],
+      "output_key": "classification",
+      "instruction": "Read the commits ({commits}) for release {version}. Set has_breaking to true only if at least one commit changes a public interface incompatibly (look for '!' or 'BREAKING'). Give a one-sentence summary.",
+      "output_schema": {"type": "object", "additionalProperties": false, "required": ["has_breaking", "summary"], "properties": {
+        "has_breaking": {"type": "boolean"},
+        "summary": {"type": "string", "minLength": 1, "maxLength": 300}
+      }},
+      "route_by": "has_breaking"
+    },
+    "draft_notes": {
+      "type": "llm",
+      "description": "Write the release notes, taking reviewer feedback into account on later visits.",
+      "inputs": ["commits", "classification", "review", "version"],
+      "output_key": "draft",
+      "instruction": "Write release notes for version {version} from the commits. Group them as Features / Fixes / Breaking changes. If reviewer feedback exists in `review`, address every point. Do not leave placeholders such as TODO.",
+      "output_schema": {"type": "object", "additionalProperties": false, "required": ["title", "body"], "properties": {
+        "title": {"type": "string", "minLength": 1, "maxLength": 100},
+        "body": {"type": "string", "minLength": 20}
+      }},
+      "guards": {"after": [["python3", "guards/no_placeholder.py"]]},
+      "max_visits": 3,
+      "max_retries": 2
+    },
+    "check_versions": {
+      "type": "function",
+      "description": "Check that a breaking release bumps the major version (fake semver check).",
+      "inputs": ["version", "commits", "classification"],
+      "output_key": "version_check",
+      "output_schema": {"type": "object", "required": ["ok", "detail"], "properties": {"ok": {"type": "boolean"}, "detail": {"type": "string"}}},
+      "command": ["python3", "scripts/check_versions.py"]
+    },
+    "review": {
+      "type": "llm",
+      "description": "Review the draft against the commits and the version check.",
+      "inputs": ["draft", "commits", "classification", "version_check"],
+      "output_key": "review",
+      "join": true,
+      "instruction": "Review the draft ({draft}) against the commits. Approve only if it is accurate, complete and mentions every breaking change. Otherwise choose revise and give concrete feedback.",
+      "output_schema": {"type": "object", "additionalProperties": false, "required": ["verdict", "feedback"], "properties": {
+        "verdict": {"enum": ["approve", "revise"]},
+        "feedback": {"type": "string"}
+      }},
+      "route_by": "verdict"
+    },
+    "confirm_publish": {
+      "type": "human",
+      "description": "The user decides whether the notes go out.",
+      "inputs": ["draft", "version", "version_check"],
+      "output_key": "confirmation",
+      "prompt": "Publish release {version} with these notes? Show the title and body to the user first.",
+      "options": ["approve", "reject"]
+    },
+    "publish": {
+      "type": "function",
+      "description": "Publish the release notes (fake: returns a URL, touches nothing).",
+      "inputs": ["version", "draft", "version_check", "confirmation"],
+      "output_key": "publication",
+      "output_schema": {"type": "object", "required": ["published", "url"], "properties": {"published": {"type": "boolean"}, "url": {"type": "string"}}},
+      "command": ["python3", "scripts/publish.py"],
+      "side_effect": true,
+      "guards": {"before": [["python3", "guards/check_publish.py"]]}
+    }
+  },
+  "edges": [
+    {"from": "START", "to": "gather_commits"},
+    {"from": "gather_commits", "to": "classify"},
+    {"from": "classify", "to": "draft_notes", "route": [true, false]},
+    {"from": "classify", "to": "check_versions", "route": true},
+    {"from": "draft_notes", "to": "review"},
+    {"from": "check_versions", "to": "review"},
+    {"from": "review", "to": "confirm_publish", "route": "approve"},
+    {"from": "review", "to": "draft_notes", "route": "revise"},
+    {"from": "confirm_publish", "to": "publish", "route": "approve"},
+    {"from": "confirm_publish", "to": "END", "route": "reject"},
+    {"from": "publish", "to": "END"}
+  ]
+}
