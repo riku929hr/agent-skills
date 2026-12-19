@@ -22,11 +22,29 @@ skills/
 
 ## Usage
 
-Place (or symlink) the skill directories you want under `~/.claude/skills/`.
+Install with either [`npx skills`](https://github.com/vercel-labs/skills) or [`gh skill`](https://cli.github.com/manual/gh_skill) (GitHub CLI, preview).
+
+### npx skills
 
 ```sh
-ln -s "$(pwd)/skills/pbcopy" ~/.claude/skills/pbcopy
-ln -s "$(pwd)/skills/resolve-conflict" ~/.claude/skills/resolve-conflict
+# Pick skills interactively
+npx skills add riku929hr/agent-skills
+
+# Install specific skills globally for Claude Code
+npx skills add riku929hr/agent-skills -g -a claude-code -s pbcopy -s resolve-conflict
+```
+
+### gh skill
+
+```sh
+# Pick skills interactively
+gh skill install riku929hr/agent-skills
+
+# Install a specific skill at user scope for Claude Code
+gh skill install riku929hr/agent-skills pbcopy --agent claude-code --scope user
+
+# Install all skills
+gh skill install riku929hr/agent-skills --all --agent claude-code --scope user
 ```
 
 Each skill is invoked automatically when a request matches the `description` in its `SKILL.md`.
