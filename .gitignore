@@ -1,1 +1,4 @@
 .workspaces/
+__pycache__/
+.pytest_cache/
+.flow-run/

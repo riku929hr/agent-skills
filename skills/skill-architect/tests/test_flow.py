@@ -793,7 +793,7 @@ def test_scaffold_in_japanese(tmp_path):
     # commands, JSON keys and status values stay in English
     assert "`python3 scripts/flow.py next`" in skill and "`python3 scripts/flow.py complete <node> --output '<json>'`" in skill
     assert '`{"choice": "<option>", "comment": "<optional>"}`' in skill and "`awaiting`" in skill and "`blocked` / `failed`" in skill
-    assert "- ノードを飛ばしたり" in skill and "TODO このスキルが" in skill
+    assert "- ノードを飛ばしたり" in skill and "TODO: トリガーとなる語句" in skill
     fn = (out / "scripts/check_versions.py").read_text()
     assert "関数ノード `check_versions`" in fn and "TODO: 実際の処理を実装し" in fn and "Resolve a user-supplied" not in fn
     guard = (out / "guards/check_publish.py").read_text()
@@ -840,3 +840,193 @@ def test_report_defaults_to_english(ex):
     ex.happy()
     assert '<html lang="en">' in report(ex, "--format", "html")
     assert "## Timeline" in report(ex)
+
+
+# --------------------------------------------------------------------------
+# guards_all (global guards) and before-payload text
+# --------------------------------------------------------------------------
+
+def write_guard(root, name, body):
+    path = root / "guards" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("import json, sys\nreq = json.load(sys.stdin)\n" + body)
+    return ["python3", f"guards/{name}"]
+
+
+def global_flow(tmp_path, guards_all=None, node_guards=None):
+    """Two-node flow: llm `a` then human `h`, so before payloads can be captured. Returns (workflow path, run dir)."""
+    root = tmp_path / "gf"
+    root.mkdir()
+    wf = {"name": "gf", "description": "d",
+          "state": {"x": {"initial": True, "schema": {"type": "string"}}, "a": {}, "h": {}},
+          "nodes": {
+              "a": {"type": "llm", "instruction": "Summarize {x}", "inputs": ["x"], "output_key": "a",
+                    "output_schema": {"type": "object", "required": ["ok"], "properties": {"ok": {"type": "boolean"}}}},
+              "h": {"type": "human", "prompt": "Approve {a}?", "options": ["yes", "no"], "inputs": ["a"], "output_key": "h"}},
+          "edges": [{"from": "START", "to": "a"}, {"from": "a", "to": "h"}, {"from": "h", "to": "END"}]}
+    if guards_all is not None:
+        wf["guards_all"] = guards_all(root)
+    if node_guards is not None:
+        wf["nodes"]["a"]["guards"] = node_guards(root)
+    path = root / "workflow.json"
+    path.write_text(json.dumps(wf))
+    return path, tmp_path / "run"
+
+
+def gcall(path, run_dir, command, *args):
+    return cli_json(command, "--workflow", path, "--run-dir", run_dir, *args)
+
+
+def gtrace(path, run_dir, name):
+    return [e for e in gcall(path, run_dir, "trace")[1] if e["event"] == name]
+
+
+def test_guards_all_before_passes_on_every_node_with_global_scope(tmp_path):
+    path, run = global_flow(tmp_path, lambda r: {"before": [write_guard(r, "g.py", "")]})
+    gcall(path, run, "start", "--input", "x=hi")
+    gcall(path, run, "next")
+    gcall(path, run, "complete", "a", "--output", '{"ok": true}')
+    gcall(path, run, "next")
+    passed = gtrace(path, run, "guard_passed")
+    assert [(e["node"], e["phase"], e["scope"]) for e in passed] == [("a", "before", "global"), ("h", "before", "global")]
+
+
+def test_guards_all_before_blocks_and_stops_run(tmp_path):
+    path, run = global_flow(tmp_path, lambda r: {"before": [write_guard(r, "g.py", "sys.stderr.write('nope'); sys.exit(1)")]})
+    gcall(path, run, "start", "--input", "x=hi")
+    code, out = gcall(path, run, "next")
+    assert code == 3 and out["status"] == "blocked" and out["node"] == "a" and out["reason"] == "nope"
+    (blocked,) = gtrace(path, run, "guard_blocked")
+    assert blocked["scope"] == "global" and blocked["phase"] == "before" and blocked["guard"] == "guards/g.py"
+
+
+def test_guards_all_after_blocks_llm_output_as_rejection(tmp_path):
+    body = "sys.exit(0 if req['output'].get('ok') else (sys.stderr.write('ok must be true') or 1))"
+    path, run = global_flow(tmp_path, lambda r: {"after": [write_guard(r, "g.py", body)]})
+    gcall(path, run, "start", "--input", "x=hi")
+    gcall(path, run, "next")
+    code, out = gcall(path, run, "complete", "a", "--output", '{"ok": false}')
+    assert code == 2 and "ok must be true" in json.dumps(out)
+    (blocked,) = gtrace(path, run, "guard_blocked")
+    assert blocked["scope"] == "global" and blocked["phase"] == "after"
+    code, out = gcall(path, run, "complete", "a", "--output", '{"ok": true}')
+    assert code == 0
+    assert [e["scope"] for e in gtrace(path, run, "guard_passed") if e["phase"] == "after"] == ["global"]
+
+
+def test_global_guards_run_before_node_guards_and_first_failure_stops(tmp_path):
+    path, run = global_flow(
+        tmp_path,
+        lambda r: {"before": [write_guard(r, "g1.py", ""), write_guard(r, "g2.py", "sys.stderr.write('g2'); sys.exit(1)")]},
+        lambda r: {"before": [write_guard(r, "n1.py", "")]})
+    gcall(path, run, "start", "--input", "x=hi")
+    code, out = gcall(path, run, "next")
+    assert code == 3 and out["reason"] == "g2"
+    events = [e for e in gcall(path, run, "trace")[1] if e["event"].startswith("guard_")]
+    assert [(e["event"], e["scope"], e["guard"]) for e in events] == [
+        ("guard_passed", "global", "guards/g1.py"), ("guard_blocked", "global", "guards/g2.py")]
+
+
+def test_global_passes_then_node_guard_runs_with_node_scope(tmp_path):
+    path, run = global_flow(
+        tmp_path, lambda r: {"before": [write_guard(r, "g1.py", "")]},
+        lambda r: {"before": [write_guard(r, "n1.py", "sys.stderr.write('node says no'); sys.exit(1)")]})
+    gcall(path, run, "start", "--input", "x=hi")
+    code, out = gcall(path, run, "next")
+    assert code == 3 and out["reason"] == "node says no"
+    scopes = [e["scope"] for e in gcall(path, run, "trace")[1] if e["event"].startswith("guard_")]
+    assert scopes == ["global", "node"]
+
+
+def test_node_guards_without_guards_all_still_get_node_scope(ex):
+    ex.happy()
+    scopes = {e["scope"] for e in events_of(ex, "guard_passed")}
+    assert scopes == {"node"}
+
+
+@pytest.mark.parametrize("bad", [
+    [], "x", {"during": [["a.py"]]}, {"before": "a.py"}, {"before": [[]]}, {"before": ["a.py"]}, {"after": [[1]]}])
+def test_validate_rejects_malformed_guards_all(bad):
+    wf = base()
+    wf["guards_all"] = bad
+    errors, _ = check(wf)
+    assert has(errors, "guards_all")
+
+
+def test_validate_accepts_well_formed_guards_all():
+    wf = base()
+    wf["guards_all"] = {"before": [["python3", "g.py"]], "after": []}
+    assert check(wf)[0] == []
+
+
+def test_guards_all_before_satisfies_side_effect_rule():
+    wf = base()
+    wf["nodes"]["b"]["side_effect"] = True
+    assert has(check(wf)[0], "side_effect node needs a before-guard")
+    wf["guards_all"] = {"before": [["python3", "g.py"]]}
+    assert check(wf)[0] == []
+    wf["guards_all"] = {"after": [["python3", "g.py"]]}
+    assert has(check(wf)[0], "side_effect node needs a before-guard")
+
+
+def test_release_notes_example_still_validates_clean():
+    wf = json.loads((EXAMPLE / "workflow.json").read_text())
+    errors, warnings = check(wf)
+    assert errors == [] and "guards_all" not in wf
+
+
+def test_before_payload_has_interpolated_instruction_and_prompt(tmp_path):
+    dump = ("import os\nwith open(os.path.join(os.environ['FLOW_RUN_DIR'], 'seen-' + req['node'] + '.json'), 'w') as f:\n"
+            "    json.dump(req, f)\n")
+    path, run = global_flow(tmp_path, lambda r: {"before": [write_guard(r, "dump.py", dump)]})
+    gcall(path, run, "start", "--input", "x=hello")
+    gcall(path, run, "next")
+    gcall(path, run, "complete", "a", "--output", '{"ok": true}')
+    gcall(path, run, "next")
+    seen_a = json.loads((run.resolve() / "seen-a.json").read_text())
+    seen_h = json.loads((run.resolve() / "seen-h.json").read_text())
+    assert seen_a["instruction"] == "Summarize hello" and "prompt" not in seen_a
+    assert seen_h["prompt"].startswith("Approve ") and "instruction" not in seen_h
+    assert {"node", "phase", "inputs", "state", "caller_cwd"} <= set(seen_a) and "output" not in seen_a
+
+
+def test_before_guard_can_stop_instruction_before_it_reaches_claude(tmp_path):
+    body = "sys.exit(1) if 'secret' in req['instruction'] else sys.exit(0)"
+    path, run = global_flow(tmp_path, None, lambda r: {"before": [write_guard(r, "scan.py", body)]})
+    gcall(path, run, "start", "--input", "x=my secret")
+    code, out = gcall(path, run, "next")
+    assert code == 3 and out["status"] == "blocked" and out["node"] == "a"
+
+
+def test_scaffold_creates_global_guard_stubs_and_lists_them(tmp_path):
+    path, _ = global_flow(tmp_path, lambda r: {"before": [["python3", "guards/audit.py"]], "after": [["python3", "guards/leak.py"]]})
+    out = tmp_path / "gen"
+    code, rep = cli_json("scaffold", path, out)
+    assert code == 0
+    for rel in ("guards/audit.py", "guards/leak.py", "tests/test_audit.py", "tests/test_leak.py"):
+        assert (out / rel).is_file(), rel
+    stub = (out / "guards/audit.py").read_text()
+    assert "guards_all" in stub and "instruction" in stub
+    compile(stub, "stub", "exec")
+    skill = (out / "SKILL.md").read_text()
+    assert "## Global guards" in skill and "- before: `python3 guards/audit.py`" in skill and "- after: `python3 guards/leak.py`" in skill
+
+
+def test_scaffold_without_guards_all_has_no_global_section(tmp_path):
+    out = tmp_path / "gen"
+    cli_json("scaffold", EXAMPLE / "workflow.json", out)
+    assert "Global guards" not in (out / "SKILL.md").read_text()
+
+
+def test_report_marks_global_guards_in_en_and_ja(tmp_path):
+    path, run = global_flow(tmp_path, lambda r: {"before": [write_guard(r, "g.py", "")]},
+                            lambda r: {"before": [write_guard(r, "n.py", "")]})
+    gcall(path, run, "start", "--input", "x=hi")
+    gcall(path, run, "next")
+    text = cli("report", "--workflow", path, "--run-dir", run).stdout
+    assert "| a | before | [global] guards/g.py | passed |" in text
+    assert "| a | before | guards/n.py | passed |" in text
+    assert "before global guard guards/g.py" in text
+    assert "<td>[global] guards/g.py</td>" in cli("report", "--workflow", path, "--run-dir", run, "--format", "html").stdout
+    set_lang(path, "ja")
+    assert "| a | before | [全体] guards/g.py | passed |" in cli("report", "--workflow", path, "--run-dir", run).stdout

@@ -16,6 +16,7 @@ All output is JSON on stdout (except `mermaid` and `report`). Exit codes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import os
@@ -33,6 +34,10 @@ START, END, DEFAULT_ROUTE = "START", "END", "DEFAULT"
 NODE_TYPES = ("function", "llm", "human")
 PYTHON_NAMES = ("python", "python3")
 SUBPROCESS_TIMEOUT = 60
+TOOL_POLICY_KEYS = ("allowed_tools", "disallowed_tools", "hooks", "rules")
+TOOL_RULE_KEYS = ("node", "tools", "action", "reason", "path_regex")
+NODE_GUARD_PHASES = ("before", "after", "transform")
+DEFAULT_HOOK_MATCHER = "Write|Edit|mcp__.*"
 EXIT_OK, EXIT_ERROR, EXIT_REJECTED, EXIT_BLOCKED, EXIT_FAILED = 0, 1, 2, 3, 4
 NODE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 STATE_REF_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -204,11 +209,18 @@ def out_edges(wf: dict, node_id: str) -> list[dict]:
     return [e for e in wf["edges"] if e["from"] == node_id]
 
 
+def error_edges(wf: dict) -> list[tuple[str, str]]:
+    """(failing node, handler) pairs declared with `on_error`."""
+    return [(nid, n["on_error"]) for nid, n in wf["nodes"].items()
+            if isinstance(n, dict) and isinstance(n.get("on_error"), str)]
+
+
 def adjacency(wf: dict) -> dict[str, list[str]]:
+    """Graph used for reachability: normal edges plus on_error edges (node -> handler)."""
     adj: dict[str, list[str]] = {n: [] for n in [START, *wf["nodes"]]}
-    for e in wf["edges"]:
-        if e["from"] in adj and e["to"] not in adj[e["from"]]:
-            adj[e["from"]].append(e["to"])
+    for src, dst in [*((e["from"], e["to"]) for e in wf["edges"]), *error_edges(wf)]:
+        if src in adj and dst not in adj[src]:
+            adj[src].append(dst)
     return adj
 
 
@@ -277,6 +289,10 @@ def _shape_errors(wf) -> list[str]:
             errors.append(f"'{key}' must be {'an object' if kind is dict else 'a list'}")
     if errors:
         return errors
+    if "guards_all" in wf:
+        errors.extend(_guards_shape_errors(wf["guards_all"], "workflow", "guards_all"))
+    if "tool_policy" in wf:
+        errors.extend(_tool_policy_errors(wf["tool_policy"], wf["nodes"]))
     for key, spec in wf["state"].items():
         if not isinstance(spec, dict):
             errors.append(f"state.{key}: must be an object")
@@ -321,16 +337,70 @@ def _node_shape_errors(nid: str, node) -> list[str]:
     for key, minimum in (("max_visits", 1), ("max_retries", 0)):
         if key in node and not (isinstance(node[key], int) and not isinstance(node[key], bool) and node[key] >= minimum):
             errors.append(f"{where}: {key} must be an integer >= {minimum}")
-    guards = node.get("guards", {})
-    if not isinstance(guards, dict):
-        errors.append(f"{where}: guards must be an object with 'before' / 'after'")
-    else:
-        for phase, cmds in guards.items():
-            if phase not in ("before", "after") or not (
-                    isinstance(cmds, list) and all(_is_str_list(c) for c in cmds)):
-                errors.append(f"{where}: guards.{phase} must be 'before'/'after' holding a list of commands")
+    errors.extend(_guards_shape_errors(node.get("guards", {}), where, "guards", NODE_GUARD_PHASES))
     if node.get("side_effect") and kind != "function":
         errors.append(f"{where}: side_effect is only valid on function nodes")
+    if "on_error" in node:
+        if kind != "function":
+            errors.append(f"{where}: on_error is only valid on function nodes")
+        elif not (isinstance(node["on_error"], str) and node["on_error"]):
+            errors.append(f"{where}: on_error must be a node id")
+    return errors
+
+
+def _guards_shape_errors(guards, where: str, label: str, phases: tuple[str, ...] = ("before", "after")) -> list[str]:
+    """Shape check shared by a node's `guards` and the workflow's `guards_all` (no transform there)."""
+    names = "'" + "'/'".join(phases) + "'"
+    if not isinstance(guards, dict):
+        return [f"{where}: {label} must be an object with {' / '.join(repr(x) for x in phases)}"]
+    return [f"{where}: {label}.{phase} must be {names} holding a list of commands"
+            for phase, cmds in guards.items()
+            if phase not in phases or not (isinstance(cmds, list) and all(_is_str_list(c) for c in cmds))]
+
+
+def _regex_error(pattern, where: str) -> str | None:
+    if not isinstance(pattern, str) or not pattern:
+        return f"{where}: must be a non-empty regex string"
+    try:
+        re.compile(pattern)
+    except re.error as exc:
+        return f"{where}: invalid regex ({exc})"
+    return None
+
+
+def _tool_policy_errors(policy, nodes: dict) -> list[str]:
+    """Shape check for the optional top-level `tool_policy` (see references/workflow-spec.md)."""
+    if not isinstance(policy, dict):
+        return ["tool_policy: must be an object"]
+    errors = [f"tool_policy: unknown key '{k}'" for k in policy if k not in TOOL_POLICY_KEYS]
+    for key in ("allowed_tools", "disallowed_tools"):
+        if key in policy and not (isinstance(policy[key], list) and all(isinstance(v, str) for v in policy[key])):
+            errors.append(f"tool_policy.{key}: must be a list of strings (an empty list is the same as omitting it)")
+    hooks = policy.get("hooks", {})
+    if not isinstance(hooks, dict) or set(hooks) - {"matcher"}:
+        errors.append("tool_policy.hooks: must be an object with only 'matcher'")
+    elif "matcher" in hooks and (e := _regex_error(hooks["matcher"], "tool_policy.hooks.matcher")):
+        errors.append(e)
+    rules = policy.get("rules", [])
+    if not isinstance(rules, list):
+        return errors + ["tool_policy.rules: must be a list"]
+    for i, rule in enumerate(rules):
+        where = f"tool_policy.rules[{i}]"
+        if not isinstance(rule, dict):
+            errors.append(f"{where}: must be an object")
+            continue
+        errors += [f"{where}: unknown key '{k}'" for k in rule if k not in TOOL_RULE_KEYS]
+        node = rule.get("node")
+        if node != "*" and not (isinstance(node, str) and node in nodes and nodes[node].get("type") in ("llm", "human")):
+            errors.append(f"{where}: node must be \"*\" or an existing llm/human node id")
+        if e := _regex_error(rule.get("tools"), f"{where}.tools"):
+            errors.append(e)
+        if "path_regex" in rule and (e := _regex_error(rule["path_regex"], f"{where}.path_regex")):
+            errors.append(e)
+        if rule.get("action") != "deny":
+            errors.append(f"{where}: action must be \"deny\"")
+        if not (isinstance(rule.get("reason"), str) and rule["reason"]):
+            errors.append(f"{where}: reason must be a non-empty string")
     return errors
 
 
@@ -408,6 +478,7 @@ def validate_workflow(wf) -> tuple[list[str], list[str]]:
             errors.append(f"edges[{i}]: unknown target '{e['to']}'")
         if e["to"] == START:
             errors.append(f"edges[{i}]: START cannot be a target")
+    errors += _on_error_errors(wf)
     if errors:
         return errors, warnings
     adj = adjacency(wf)
@@ -430,6 +501,31 @@ def validate_workflow(wf) -> tuple[list[str], list[str]]:
     return errors, warnings
 
 
+def _on_error_errors(wf: dict) -> list[str]:
+    errors = []
+    nodes = wf["nodes"]
+    pairs = error_edges(wf)
+    if pairs and "last_error" not in wf["state"]:
+        errors.append("on_error is used, so 'last_error' must be declared in state")
+    targets = {dst for _, dst in pairs}
+    for nid, handler in pairs:
+        where = f"node '{nid}': on_error"
+        if handler not in nodes:
+            errors.append(f"{where} handler '{handler}' does not exist")
+            continue
+        if handler == nid:
+            errors.append(f"{where} cannot be the node itself")
+        if nodes[handler]["type"] != "function":
+            errors.append(f"{where} handler '{handler}' must be a function node")
+        if nodes[handler].get("join"):
+            errors.append(f"{where} handler '{handler}' must not have join")
+        if "on_error" in nodes[handler]:
+            errors.append(f"{where} handler '{handler}' has its own on_error (chained on_error is not allowed)")
+        if nid in targets and nid != handler:
+            errors.append(f"{where}: node is itself the handler of another on_error (chained on_error is not allowed)")
+    return errors
+
+
 def _reachability_errors(wf: dict, adj: dict[str, list[str]]) -> list[str]:
     errors = []
     from_start = reachable(adj, START)
@@ -437,8 +533,8 @@ def _reachability_errors(wf: dict, adj: dict[str, list[str]]) -> list[str]:
         if nid not in from_start:
             errors.append(f"node '{nid}' is not reachable from START")
     reverse: dict[str, list[str]] = {n: [] for n in [*wf["nodes"], END]}
-    for e in wf["edges"]:
-        reverse[e["to"]].append(e["from"])
+    for src, dst in [*((e["from"], e["to"]) for e in wf["edges"]), *error_edges(wf)]:
+        reverse[dst].append(src)
     to_end = reachable(reverse, END)
     for nid in wf["nodes"]:
         if nid not in to_end:
@@ -449,6 +545,7 @@ def _reachability_errors(wf: dict, adj: dict[str, list[str]]) -> list[str]:
 def _cycle_errors(wf: dict) -> list[str]:
     errors = []
     edges = [(e["from"], e["to"], "route" in e) for e in wf["edges"] if e["from"] != START and e["to"] != END]
+    edges += [(src, dst, True) for src, dst in error_edges(wf)]  # on_error is conditional, like a routed edge
     adj: dict[str, list[str]] = {n: [] for n in wf["nodes"]}
     for a, b, _ in edges:
         adj[a].append(b)
@@ -515,6 +612,8 @@ def _state_errors(wf: dict, adj: dict[str, list[str]]) -> list[str]:
             if key not in state:
                 errors.append(f"node '{nid}': output_key '{key}' is not declared in state")
             writers.setdefault(key, []).append(nid)
+    if error_edges(wf):
+        writers.setdefault("last_error", []).extend(src for src, _ in error_edges(wf))
     for nid, node in nodes.items():
         for key in node.get("inputs", []):
             if key not in state:
@@ -536,8 +635,9 @@ def _side_effect_errors(wf: dict, adj: dict[str, list[str]]) -> list[str]:
         seen.add(n)
         if wf["nodes"][n]["type"] != "human":
             stack.extend(adj[n])
+    global_before = bool(wf.get("guards_all", {}).get("before"))
     for nid, node in wf["nodes"].items():
-        if node.get("side_effect") and not node.get("guards", {}).get("before") and nid in seen:
+        if node.get("side_effect") and not global_before and not node.get("guards", {}).get("before") and nid in seen:
             errors.append(f"node '{nid}': side_effect node needs a before-guard or a human node on every path to it")
     return errors
 
@@ -600,6 +700,13 @@ def render_mermaid(wf: dict, overlay: dict | None = None) -> str:
             taken.append(i)
             text = f"{text} ×{count}".strip()
         lines.append(f'    {src} -->|"{_mermaid_label(text)}"| {dst}' if text else f"    {src} --> {dst}")
+    err_pairs = error_edges(wf)
+    for k, (src, dst) in enumerate(err_pairs):
+        count = overlay["errors"][src] if overlay else 0
+        text = "on_error" + (f" ×{count}" if count else "")
+        if count:
+            taken.append(len(wf["edges"]) + k)
+        lines.append(f'    {_mermaid_id(src)} -.->|"{text}"| {_mermaid_id(dst)}')
     if side_effects:
         lines.append("    classDef sideEffect stroke:#c00,stroke-width:3px,stroke-dasharray:4 2")
         lines.append(f"    class {','.join(side_effects)} sideEffect")
@@ -615,7 +722,7 @@ def render_mermaid(wf: dict, overlay: dict | None = None) -> str:
                               ("stopped", [_mermaid_id(stopped)] if stopped in wf["nodes"] else [])):
             if members:
                 lines.append(f"    class {','.join(members)} {name}")
-        for i in range(len(wf["edges"])):
+        for i in range(len(wf["edges"]) + len(err_pairs)):
             lines.append(f"    linkStyle {i} stroke:#2a9d4a,stroke-width:3px" if i in taken
                          else f"    linkStyle {i} stroke:#bbb,stroke-dasharray:4 3")
     return "\n".join(lines)
@@ -683,6 +790,30 @@ def run_function(node_id: str, node: dict, inputs: dict, cwd: Path, env: dict):
         return None, f"command printed invalid JSON: {exc}"
 
 
+def canonical_hash(value) -> str:
+    """sha256 of the canonical JSON form of a value (trace records hashes, never content)."""
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def run_transform(cmd: list[str], payload: dict, cwd: Path, env: dict):
+    """Run one transform command; return (new_output, error). Fail closed on anything but `{"output": ...}`."""
+    try:
+        proc = subprocess.run(resolve_command(cmd), input=json.dumps(payload), capture_output=True,
+                              text=True, cwd=cwd, env=env, timeout=SUBPROCESS_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"transform {' '.join(cmd)} could not run: {exc}"
+    if proc.returncode != 0:
+        return None, proc.stderr.strip() or proc.stdout.strip() or f"transform {' '.join(cmd)} exited {proc.returncode}"
+    try:
+        result = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        return None, f"transform {' '.join(cmd)} printed invalid JSON: {exc}"
+    if not isinstance(result, dict) or "output" not in result:
+        return None, f"transform {' '.join(cmd)} must print a JSON object with an 'output' key"
+    return result["output"], None
+
+
 # --------------------------------------------------------------------------
 # Runtime
 # --------------------------------------------------------------------------
@@ -741,21 +872,56 @@ class Run:
         self.st.update(status="blocked", node=node, reason=reason)
 
     def check_guards(self, nid: str, phase: str, output=None) -> str | None:
-        """Run a node's guards for `phase`, trace each result, and return the first block reason."""
+        """Run guards_all, then the node's own guards, for `phase`; trace each result and return the first block reason."""
         node = self.wf["nodes"][nid]
         payload = {"node": nid, "phase": phase, "inputs": self.inputs_for(node)}
+        if phase == "before" and node["type"] == "llm":
+            payload["instruction"] = interpolate(node["instruction"], self.state)
+        elif phase == "before" and node["type"] == "human":
+            payload["prompt"] = interpolate(node["prompt"], self.state)
         if phase == "after":
             payload["output"] = output
         payload.update(state=self.state, caller_cwd=self.st["caller_cwd"])
-        results = run_guards(node.get("guards", {}).get(phase, []), payload, self.base_dir,
-                             child_env(self.st["caller_cwd"], self.dir))
-        for r in results:
-            if r["reason"]:
-                self.trace("guard_blocked", nid, phase=phase, guard=r["guard"], duration_ms=r["duration_ms"],
-                           reason=r["reason"])
-                return r["reason"]
-            self.trace("guard_passed", nid, phase=phase, guard=r["guard"], duration_ms=r["duration_ms"])
+        env = child_env(self.st["caller_cwd"], self.dir)
+        for scope, guards in (("global", self.wf.get("guards_all", {})), ("node", node.get("guards", {}))):
+            for r in run_guards(guards.get(phase, []), payload, self.base_dir, env):
+                if r["reason"]:
+                    self.trace("guard_blocked", nid, phase=phase, scope=scope, guard=r["guard"],
+                               duration_ms=r["duration_ms"], reason=r["reason"])
+                    return r["reason"]
+                self.trace("guard_passed", nid, phase=phase, scope=scope, guard=r["guard"], duration_ms=r["duration_ms"])
         return None
+
+    def apply_transforms(self, nid: str, output):
+        """Run the node's `guards.transform` commands in order on a schema-valid output.
+
+        Returns (output, reason, hard). `reason` is set when a transform failed (hard=False) or the final output
+        violates the schema (hard=True). Each transform is traced as `output_transformed` with hashes only.
+        """
+        node = self.wf["nodes"][nid]
+        commands = node.get("guards", {}).get("transform", [])
+        if not commands:
+            return output, None, False
+        env = child_env(self.st["caller_cwd"], self.dir)
+        for cmd in commands:
+            payload = {"node": nid, "phase": "transform", "inputs": self.inputs_for(node), "output": output,
+                       "state": self.state, "caller_cwd": self.st["caller_cwd"]}
+            started = time.monotonic()
+            new, error = run_transform(cmd, payload, self.base_dir, env)
+            duration_ms = round((time.monotonic() - started) * 1000)
+            if error:
+                self.trace("guard_blocked", nid, phase="transform", scope="node", guard=guard_name(cmd),
+                           duration_ms=duration_ms, reason=error)
+                return output, error, False
+            before, after = canonical_hash(output), canonical_hash(new)
+            self.trace("output_transformed", nid, guard=guard_name(cmd), duration_ms=duration_ms,
+                       changed=before != after, before_sha256=before, after_sha256=after)
+            output = new
+        schema = effective_schema(node)
+        problems = check_value(output, schema) if schema else []
+        if problems:
+            return output, "transformed output violates output_schema: " + "; ".join(problems), True
+        return output, None, False
 
     def stopped(self) -> bool:
         return self.st["status"] in ("blocked", "failed")
@@ -811,6 +977,17 @@ class Run:
             return
         self.activate(nid, targets)
 
+    def route_error(self, nid: str, reason: str) -> None:
+        """A function node failed and declares on_error: record last_error and activate the handler.
+
+        The node's normal out-edges are not activated. Other active parallel branches keep running.
+        """
+        handler = self.wf["nodes"][nid]["on_error"]
+        self.st["arrivals"].pop(nid, None)
+        self.state["last_error"] = {"node": nid, "reason": reason}
+        self.trace("error_routed", nid, handler=handler, reason=reason)
+        self.activate(nid, [handler])
+
     # execution ------------------------------------------------------------
     def advance(self) -> None:
         """Run everything the runtime can decide on its own, stopping at llm/human nodes."""
@@ -852,7 +1029,14 @@ class Run:
             schema_errors = check_value(output, node["output_schema"])
             error = "output violates output_schema: " + "; ".join(schema_errors) if schema_errors else None
         if error:
-            self.fail(nid, error)
+            if node.get("on_error"):
+                self.route_error(nid, error)
+            else:
+                self.fail(nid, error)
+            return
+        output, reason, hard = self.apply_transforms(nid, output)
+        if reason:
+            (self.fail if hard else self.block)(nid, reason)
             return
         reason = self.check_guards(nid, "after", output)
         if reason:
@@ -968,7 +1152,9 @@ def cmd_complete(args) -> int:
     except (json.JSONDecodeError, OSError) as exc:
         output, errors = None, [f"output is not valid JSON: {exc}"]
     if not errors:
-        reason = run.check_guards(nid, "after", output)
+        output, reason, _ = run.apply_transforms(nid, output)
+        if not reason:
+            reason = run.check_guards(nid, "after", output)
         errors = [reason] if reason else []
     if errors:
         run.st["retries"][nid] += 1
@@ -1122,16 +1308,26 @@ MESSAGES: dict[str, dict] = {
     "en": {
         "run_protocol": RUN_PROTOCOL,
         "rules": RULES,
-        "description_todo": "TODO write a description that says what this skill does, when to use it, "
-                            "and the trigger phrases (include Japanese phrases if relevant).",
+        "description_todo": "TODO: add trigger phrases (include Japanese phrases if relevant).",
         "overview": "Overview",
         "intro": "This skill is a deterministic workflow (an ADK 2.x style graph). `scripts/flow.py` runs it; "
                  "you only handle the `llm` and `human` nodes it hands you.\n",
         "diagram": "Workflow diagram",
         "how_to_run": "How to run",
         "rules_heading": "Rules",
+        "tool_policy_heading": "Tool policy",
+        "tool_policy_text": "This skill restricts which tools Claude may call (`tool_policy` in `workflow.json`). "
+                            "`disallowed-tools` / `allowed-tools` in the frontmatter apply while the skill is active. "
+                            "Rules are enforced by the PreToolUse hook `hooks/tool_guard.py` (matcher is a regex, so "
+                            "`mcp__.*` covers MCP tools); a blocked call prints its reason, so report it and do not work around it. "
+                            "Limits: once the skill has been invoked the hook stays active for the whole session "
+                            "(it passes when no run is active), and it does not cover tool calls made by subagents.",
+        "tg_test_doc": "Smoke tests for hooks/tool_guard.py. Extend them with your own rules.",
+        "tg_test_tool": "first tool name of the first rule",
+        "tg_test_adapt": "TODO: adapt to your rules (node, path_regex)",
         "functions_heading": "Function nodes (run automatically, nothing to do)",
         "function_columns": ["Node", "Purpose", "Side effect", "Guards"],
+        "on_error_note": "On error: `{nid}` routes its failure to `{handler}` (the reason is written to state `last_error`; guard blocks are never routed).",
         "yes": "yes",
         "no": "no",
         "node_heading": "Node `{nid}` ({type})",
@@ -1151,10 +1347,18 @@ Must be deterministic for the same inputs. A nonzero exit marks the node as fail
         "fn_todo": "TODO: implement the real logic and remove PLACEHOLDER.",
         "fn_example": "e.g. repo = resolve(inputs[\"repo_path\"], caller_cwd)",
         "guard_doc_head": "Guard used by node `{node}`.",
-        "guard_doc_body": '''stdin:  JSON {"node", "phase": "before"|"after", "inputs", "output" (after only), "state", "caller_cwd"}
+        "guard_doc_body": '''stdin:  JSON {"node", "phase": "before"|"after", "inputs", "instruction" (before, llm node) / "prompt" (before, human node), "output" (after only), "state", "caller_cwd"}
         ("caller_cwd" is the absolute dir where the user started the run; resolve relative paths against it.
         The script's own cwd is the workflow.json directory.)
 exit 0 = pass; nonzero = block, with the reason printed to stderr.''',
+        "transform_doc_head": "Output transform used by node `{node}` (`guards.transform`).",
+        "transform_doc_body": '''stdin:  JSON {"node", "phase": "transform", "inputs", "output", "state", "caller_cwd"}
+stdout: JSON {"output": <new output>}; it must still match the node's output_schema.
+Deterministic normalization only (trim, canonicalize, redact known patterns). Exit nonzero to fail closed.''',
+        "transform_fn_doc": "Return the normalized output.",
+        "transform_todo": "TODO: implement the normalization. Never fix semantically wrong output here; reject it with a guard instead.",
+        "test_transform": "TODO: add real input/output cases for the transform ({path})",
+        "transform_note": "Transform guards on this node (run after the output passes the schema, before the after-guards): ",
         "guard_check_doc": "Return a reason string to block, or None to pass.",
         "guard_todo": "TODO: implement the guard. Fail closed: block when the input is missing or malformed.",
         "test_known": "TODO: add real input/output cases for {node}",
@@ -1176,21 +1380,36 @@ exit 0 = pass; nonzero = block, with the reason printed to stderr.''',
         "report_guards": "Guards",
         "report_timeline": "Timeline",
         "report_no_guard": "No guard ran.",
+        "global_marker": "[global]",
+        "global_guards_heading": "Global guards (run before / after every node)",
+        "global_guards_text": "These guards run on every node, before the node's own guards. If one blocks, report the reason and stop.",
+        "guard_doc_head_global": "Global guard (`guards_all`): runs on every node.",
         "guard_columns": ["seq", "node", "phase", "guard", "result", "duration_ms", "reason"],
         "timeline_columns": ["seq", "time", "event", "node", "detail"],
     },
     "ja": {
         "run_protocol": RUN_PROTOCOL_JA,
         "rules": RULES_JA,
-        "description_todo": "TODO このスキルが何をするか、いつ使うか、トリガーとなる語句（日本語の語句を含める）を説明する description を書く",
+        "description_todo": "TODO: トリガーとなる語句（日本語の語句を含める）を追加する。",
         "overview": "概要",
         "intro": "このスキルは決定論的なワークフロー（ADK 2.x 形式のグラフ）である。実行は `scripts/flow.py` が行い、"
                  "Claude は渡された `llm` ノードと `human` ノードだけを扱う。\n",
         "diagram": "ワークフロー図",
         "how_to_run": "実行手順",
         "rules_heading": "ルール",
+        "tool_policy_heading": "ツールポリシー",
+        "tool_policy_text": "このスキルは Claude が呼べるツールを制限する（`workflow.json` の `tool_policy`）。"
+                            "frontmatter の `disallowed-tools` / `allowed-tools` はスキルが有効な間だけ効く。"
+                            "ルールは PreToolUse フック `hooks/tool_guard.py` が強制する（matcher は正規表現なので "
+                            "`mcp__.*` で MCP ツールも対象になる）。ブロックされたら理由を報告し、回避策は取らない。"
+                            "制限: 一度スキルを呼び出すとフックはセッション全体で有効なままになる（実行中のランが無ければ通過する）。"
+                            "サブエージェントのツール呼び出しは対象外である。",
+        "tg_test_doc": "hooks/tool_guard.py のスモークテスト。自分のルールに合わせて拡張すること。",
+        "tg_test_tool": "最初のルールの最初のツール名",
+        "tg_test_adapt": "TODO: ルール（node, path_regex）に合わせて調整する",
         "functions_heading": "関数ノード（自動実行・操作不要）",
         "function_columns": ["ノード", "目的", "副作用", "ガード"],
+        "on_error_note": "エラー時: `{nid}` は失敗を `{handler}` に回す（理由は state `last_error` に書かれる。ガードのブロックは回されない）。",
         "yes": "あり",
         "no": "なし",
         "node_heading": "ノード `{nid}`（{type}）",
@@ -1210,10 +1429,18 @@ stdout: workflow.json のこのノードの output_schema に一致する JSON
         "fn_todo": "TODO: 実際の処理を実装し、PLACEHOLDER を削除する。",
         "fn_example": "例: repo = resolve(inputs[\"repo_path\"], caller_cwd)",
         "guard_doc_head": "ノード `{node}` が使うガード。",
-        "guard_doc_body": '''stdin:  JSON {"node", "phase": "before"|"after", "inputs", "output" (after のみ), "state", "caller_cwd"}
+        "guard_doc_body": '''stdin:  JSON {"node", "phase": "before"|"after", "inputs", "instruction" (before・llm ノード) / "prompt" (before・human ノード), "output" (after のみ), "state", "caller_cwd"}
         ("caller_cwd" はユーザーが実行を開始した絶対パスのディレクトリ。相対パスはこれを基準に解決する。
         このスクリプト自身の cwd は workflow.json のあるディレクトリ)
 終了コード 0 = 通過、0 以外 = ブロック（理由は stderr に出力する）。''',
+        "transform_doc_head": "ノード `{node}` の出力変換（`guards.transform`）。",
+        "transform_doc_body": '''stdin:  JSON {"node", "phase": "transform", "inputs", "output", "state", "caller_cwd"}
+stdout: JSON {"output": <新しい出力>}。結果はノードの output_schema を満たす必要がある。
+決定的な正規化のみ（トリム、正準化、既知パターンのマスク）。失敗時は非 0 で終了（fail closed）。''',
+        "transform_fn_doc": "正規化した出力を返す。",
+        "transform_todo": "TODO: 正規化を実装する。意味的に誤った出力はここで直さず、ガードで reject する。",
+        "test_transform": "TODO: 変換の入出力ケースを追加する ({path})",
+        "transform_note": "このノードの変換ガード（出力がスキーマを満たした後、after ガードの前に実行）: ",
         "guard_check_doc": "ブロックする場合は理由の文字列を、通過させる場合は None を返す。",
         "guard_todo": "TODO: ガードを実装する。fail closed にする（入力が無い・不正な場合はブロックする）。",
         "test_known": "TODO: {node} の実際の入出力ケースを追加する",
@@ -1235,6 +1462,10 @@ stdout: workflow.json のこのノードの output_schema に一致する JSON
         "report_guards": "ガード",
         "report_timeline": "タイムライン",
         "report_no_guard": "実行されたガードはありません。",
+        "global_marker": "[全体]",
+        "global_guards_heading": "グローバルガード（すべてのノードの前後で実行）",
+        "global_guards_text": "これらのガードはすべてのノードで、ノード固有のガードより先に実行される。ブロックされたら理由を報告して停止する。",
+        "guard_doc_head_global": "グローバルガード（`guards_all`）: すべてのノードで実行される。",
         "guard_columns": ["連番", "ノード", "フェーズ", "ガード", "結果", "所要時間(ms)", "理由"],
         "timeline_columns": ["連番", "時刻", "イベント", "ノード", "詳細"],
     },
@@ -1252,7 +1483,7 @@ def texts(wf: dict) -> dict:
 
 def run_overlay(wf: dict, events: list[dict], st: dict) -> dict:
     """Summarize a trace for render_mermaid: visits, guard results and taken edges per node."""
-    overlay = {"visits": Counter(), "guards": {n: Counter() for n in wf["nodes"]}, "edges": Counter(),
+    overlay = {"visits": Counter(), "errors": Counter(), "guards": {n: Counter() for n in wf["nodes"]}, "edges": Counter(),
                "stopped": st["node"] if st["status"] in ("blocked", "failed") else None}
     index_of = {id(e): i for i, e in enumerate(wf["edges"])}
     if events:
@@ -1262,6 +1493,8 @@ def run_overlay(wf: dict, events: list[dict], st: dict) -> dict:
             overlay["visits"][ev["node"]] += 1
         elif ev["event"] in ("guard_passed", "guard_blocked"):
             overlay["guards"][ev["node"]][ev["event"].removeprefix("guard_")] += 1
+        elif ev["event"] == "error_routed":
+            overlay["errors"][ev["node"]] += 1
         elif ev["event"] == "routed":
             route = ev.get("route")
             overlay["edges"].update(index_of[id(e)] for e in
@@ -1283,7 +1516,11 @@ def event_detail(ev: dict) -> str:
         route = f"route={json.dumps(ev['route'], ensure_ascii=False)} " if ev["route"] is not None else ""
         return f"{route}-> {', '.join(ev['targets']) or '(none)'}"
     if kind in ("guard_passed", "guard_blocked"):
-        return f"{ev['phase']} guard {ev['guard']}" + (f": {ev['reason']}" if "reason" in ev else "")
+        return f"{ev['phase']} {'global ' if ev.get('scope') == 'global' else ''}guard {ev['guard']}" + (f": {ev['reason']}" if "reason" in ev else "")
+    if kind == "output_transformed":
+        return f"transform {ev['guard']}: {'changed' if ev['changed'] else 'unchanged'}"
+    if kind == "error_routed":
+        return f"-> {ev['handler']}: {ev['reason']}"
     if kind == "output_rejected":
         return f"{'; '.join(ev['errors'])} (retries left: {ev['retries_left']})"
     return ev.get("reason", "")
@@ -1310,9 +1547,13 @@ def build_report(run: Run) -> dict:
                    (t["report_started"], events[0]["ts"]), (t["report_last_event"], events[-1]["ts"]),
                    (t["report_steps"], steps)],
         "mermaid": render_mermaid(run.wf, run_overlay(run.wf, events, st)),
-        "guards": [[e["seq"], e["node"], e["phase"], e["guard"], e["event"].removeprefix("guard_"),
+        "guards": sorted([[e["seq"], e["node"], e["phase"],
+                    (t["global_marker"] + " " if e.get("scope") == "global" else "") + e["guard"],
+                    e["event"].removeprefix("guard_"),
                     e["duration_ms"], e.get("reason", "")]
-                   for e in events if e["event"] in ("guard_passed", "guard_blocked")],
+                   for e in events if e["event"] in ("guard_passed", "guard_blocked")] +
+                  [[e["seq"], e["node"], "transform", e["guard"], "changed" if e["changed"] else "unchanged",
+                    e["duration_ms"], ""] for e in events if e["event"] == "output_transformed"], key=lambda row: row[0]),
         "timeline": [[e["seq"], clock(e["ts"]), e["event"], e.get("node", ""), event_detail(e)] for e in events],
     }
 
@@ -1404,14 +1645,22 @@ def command_script(cmd: list[str]) -> str | None:
 
 
 def _script_jobs(wf: dict) -> list[dict]:
-    """Every local script the workflow needs, as dicts: path, kind (function|guard), node, desc."""
+    """Every local script the workflow needs, as dicts: path, kind (function|guard|transform), node, desc.
+
+    Scripts of `guards_all` come first with node None and scope "global"."""
     jobs: dict[str, dict] = {}
+    for phase in ("before", "after"):
+        for cmd in wf.get("guards_all", {}).get(phase, []):
+            path = command_script(cmd)
+            if path and path not in jobs:
+                jobs[path] = {"path": path, "kind": "guard", "node": None, "desc": "", "scope": "global"}
     for nid, node in wf["nodes"].items():
         entries = []
         if node["type"] == "function":
             entries.append(("function", node["command"]))
-        for phase in ("before", "after"):
-            entries.extend(("guard", cmd) for cmd in node.get("guards", {}).get(phase, []))
+        for phase in NODE_GUARD_PHASES:
+            entries.extend(("transform" if phase == "transform" else "guard", cmd)
+                           for cmd in node.get("guards", {}).get(phase, []))
         for kind, cmd in entries:
             path = command_script(cmd)
             if path and path not in jobs:
@@ -1452,7 +1701,7 @@ if __name__ == "__main__":
 
 def render_guard_stub(job: dict, t: dict) -> str:
     return f'''#!/usr/bin/env python3
-"""{t['guard_doc_head'].format(node=job['node'])}
+"""{t['guard_doc_head_global'] if job.get('scope') == 'global' else t['guard_doc_head'].format(node=job['node'])}
 
 {t['guard_doc_body']}
 """
@@ -1471,6 +1720,28 @@ if __name__ == "__main__":
     if reason:
         print(reason, file=sys.stderr)
         sys.exit(1)
+'''
+
+
+def render_transform_stub(job: dict, t: dict) -> str:
+    return f'''#!/usr/bin/env python3
+"""{t['transform_doc_head'].format(node=job['node'])}
+
+{t['transform_doc_body']}
+"""
+import json
+import sys
+
+
+def transform(output):
+    """{t['transform_fn_doc']}"""
+    # {t['transform_todo']}
+    return output
+
+
+if __name__ == "__main__":
+    request = json.load(sys.stdin)
+    json.dump({{"output": transform(request["output"])}}, sys.stdout)
 '''
 
 
@@ -1508,6 +1779,18 @@ def test_output_matches_schema():
 def test_known_input_gives_expected_output():
     pytest.fail("{t['test_known'].format(node=job['node'])}")
 '''
+    if job["kind"] == "transform":
+        return head + f'''def test_unchanged_output_is_echoed():
+    out = {{"k": 1}}
+    proc = run_script({{"node": {job['node']!r}, "phase": "transform", "inputs": {{}}, "output": out,
+                       "state": {{}}, "caller_cwd": str(ROOT)}})
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == {{"output": out}}
+
+
+def test_known_input_gives_expected_output():
+    pytest.fail("{t['test_transform'].format(path=job['path'])}")
+'''
     return head + f'''def test_passes_on_valid_input():
     pytest.fail("{t['test_valid'].format(path=job['path'])}")
 
@@ -1521,23 +1804,96 @@ def _schema_block(schema) -> str:
     return "```json\n" + json.dumps(schema, ensure_ascii=False, indent=2) + "\n```"
 
 
+def render_frontmatter(wf: dict, t: dict) -> str:
+    desc = " ".join(f"{wf.get('description') or ''} {t['description_todo']}".split())
+    # json.dumps yields a double-quoted string that is also valid YAML (escapes ':', quotes, newlines).
+    lines = ["---", f"name: {wf['name']}", f"description: {json.dumps(desc, ensure_ascii=False)}"]
+    policy = wf.get("tool_policy")
+    if policy:
+        for key, fm_key in (("allowed_tools", "allowed-tools"), ("disallowed_tools", "disallowed-tools")):
+            if policy.get(key):
+                lines += [f"{fm_key}:"] + [f"  - {json.dumps(tool)}" for tool in policy[key]]
+        if policy.get("rules"):
+            matcher = policy.get("hooks", {}).get("matcher", DEFAULT_HOOK_MATCHER)
+            command = 'python3 "${CLAUDE_PLUGIN_ROOT}/hooks/tool_guard.py"'
+            lines += ["hooks:", "  PreToolUse:", f"    - matcher: {json.dumps(matcher)}", "      hooks:",
+                      "        - type: command", f"          command: {json.dumps(command)}",
+                      "          timeout: 10", "          onFailure: block"]
+    return "\n".join(lines + ["---\n"])
+
+
+def render_tool_guard_test(wf: dict, t: dict) -> str:
+    rules = wf["tool_policy"]["rules"]
+    rule = next((r for r in rules if "path_regex" not in r), rules[0])
+    node = rule["node"] if rule["node"] != "*" else None
+    tool = re.sub(r"[^A-Za-z0-9_]", "", rule["tools"].split("|")[0]) or "Write"
+    return f'''"""{t['tg_test_doc']}"""
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+GUARD = ROOT / "hooks" / "tool_guard.py"
+WORKFLOW = json.loads((ROOT / "workflow.json").read_text(encoding="utf-8"))
+NODE = {node!r}  # None: the first rule applies to every node
+TOOL = {tool!r}  # {t['tg_test_tool']}
+
+
+def run_guard(tmp_path, status, tool=TOOL):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(exist_ok=True)
+    if status is not None:
+        (run_dir / "status.json").write_text(status if isinstance(status, str) else json.dumps(status), encoding="utf-8")
+    env = {{**os.environ, "FLOW_RUN_DIR": str(run_dir)}}
+    payload = {{"tool_name": tool, "tool_input": {{"file_path": "x.txt", "command": "x"}}, "cwd": str(tmp_path)}}
+    return subprocess.run([sys.executable, str(GUARD)], input=json.dumps(payload), capture_output=True, text=True, env=env)
+
+
+def test_no_run_passes(tmp_path):
+    assert run_guard(tmp_path, None).returncode == 0
+
+
+def test_active_run_denies_listed_tool(tmp_path):
+    # {t['tg_test_adapt']}
+    awaiting = [NODE] if NODE else ["any_node"]
+    proc = run_guard(tmp_path, {{"status": "awaiting", "awaiting": awaiting}})
+    assert proc.returncode == 2 and proc.stderr.strip()
+
+
+def test_corrupt_state_fails_closed(tmp_path):
+    assert run_guard(tmp_path, "{{not json").returncode == 2
+'''
+
+
 def render_skill_md(wf: dict) -> str:
     t = texts(wf)
-    out = [f"---\nname: {wf['name']}\ndescription: {t['description_todo']}\n---\n",
+    out = [render_frontmatter(wf, t),
            f"# {wf['name']}\n", f"## {t['overview']}\n", wf.get("description") or "TODO", "", t["intro"],
            f"## {t['diagram']}\n", "```mermaid", render_mermaid(wf), "```\n",
            f"## {t['how_to_run']}\n", t["run_protocol"].replace("{name}", wf["name"]), "",
            f"## {t['rules_heading']}\n", t["rules"], ""]
+    if wf.get("tool_policy"):
+        out += [f"## {t['tool_policy_heading']}\n", t["tool_policy_text"], ""]
+    global_guards = [(p, c) for p in ("before", "after") for c in wf.get("guards_all", {}).get(p, [])]
+    if global_guards:
+        out += [f"## {t['global_guards_heading']}\n", t["global_guards_text"], "",
+                *(f"- {p}: `{' '.join(c)}`" for p, c in global_guards), ""]
     functions = [(n, d) for n, d in wf["nodes"].items() if d["type"] == "function"]
     if functions:
         columns = t["function_columns"]
         out += [f"## {t['functions_heading']}\n", f"| {' | '.join(columns)} |", f"|{' --- |' * len(columns)}"]
         for nid, node in functions:
             g = node.get("guards", {})
-            guards = "; ".join(f"{p}: {' '.join(c)}" for p in ("before", "after") for c in g.get(p, [])) or "-"
+            guards = "; ".join(f"{p}: {' '.join(c)}" for p in NODE_GUARD_PHASES for c in g.get(p, [])) or "-"
             side_effect = t["yes"] if node.get("side_effect") else t["no"]
             out.append(f"| `{nid}` | {node.get('description', '')} | {side_effect} | {guards} |")
         out.append("")
+        for src, handler in error_edges(wf):
+            out += [f"- {t['on_error_note'].format(nid=src, handler=handler)}"]
+        if error_edges(wf):
+            out.append("")
     for nid, node in wf["nodes"].items():
         if node["type"] == "function":
             continue
@@ -1552,6 +1908,8 @@ def render_skill_md(wf: dict) -> str:
         if field:
             out += [t["routing"].format(field=field), ""]
         out += [t["output_schema"], "", _schema_block(effective_schema(node)), ""]
+        if node.get("guards", {}).get("transform"):
+            out += [t["transform_note"] + ", ".join(f"`{' '.join(c)}`" for c in node["guards"]["transform"]), ""]
     return "\n".join(out).rstrip() + "\n"
 
 
@@ -1607,11 +1965,15 @@ def cmd_scaffold(args) -> int:
     put("SKILL.md", render_skill_md(wf))
     put("workflow.json", source=src)
     put("scripts/flow.py", source=Path(__file__), executable=True)
+    if wf.get("tool_policy", {}).get("rules"):
+        put("hooks/tool_guard.py", source=Path(__file__).resolve().parent / "tool_guard.py", executable=True)
+        put("tests/test_tool_guard.py", render_tool_guard_test(wf, texts(wf)))
     t = texts(wf)
     used_tests: set[str] = set()
     for job in _script_jobs(wf):
-        node = wf["nodes"][job["node"]]
-        text = render_function_stub(job, node, t) if job["kind"] == "function" else render_guard_stub(job, t)
+        node = wf["nodes"].get(job["node"], {})
+        text = {"function": lambda: render_function_stub(job, node, t),
+                "transform": lambda: render_transform_stub(job, t)}.get(job["kind"], lambda: render_guard_stub(job, t))()
         put(job["path"], text, executable=True)
         stem = Path(job["path"]).stem
         test_name = f"tests/test_{stem}.py" if stem not in used_tests else f"tests/test_{job['kind']}_{stem}.py"

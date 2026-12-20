@@ -15,14 +15,18 @@ A guardrail is enforcement the LLM cannot talk its way around. An `instruction` 
 | The LLM keeps producing invalid output | `max_retries`, then `failed` | llm node | (no direct analogue) |
 | The LLM skips or reorders steps | The runtime owns ordering; Claude cannot choose the next node | whole flow | Workflow Runtime |
 | The LLM invents a function result | The runtime executes function nodes; Claude never sees a way to supply their output | function nodes | Code function nodes |
-| A rule applies to every node | Repeat the guard on each node, or put the check in a shared guard script | all nodes | Plugins (global callbacks) |
+| The output is right in substance but needs deterministic normalization (surrounding whitespace, key order, known secret patterns) | `guards.transform` on the node; runs after the schema check and before the after-guards; the output is re-validated | any node with an output | Value-returning callback (restricted; see `adk-mapping.md`) |
+| A rule applies to every node (secrets, path allow-list, audit) | `guards_all` in `workflow.json`; it runs before each node's own guards | all nodes | Plugins (global callbacks) |
+| The text handed to Claude must be inspected or stopped before it is issued (injected state, forbidden content) | before-guard on the llm / human node; the payload carries the interpolated `instruction` / `prompt` | llm / human node | `before_model_callback` (approximation: Claude is the caller, so this inspects the task, not a model call) |
+| Claude calls a tool or MCP server itself during an llm node (Write, Bash, `mcp__*`) | `tool_policy.rules` + the generated PreToolUse hook (enforced, exit 2 blocks the call); deny a tool outright with `disallowed_tools` | llm / human node | `before_tool_callback` for tools the model calls |
+| A function step may fail and cleanup or notification is required | `on_error` on the function node routing to a handler function node (reads `last_error`, then edges to `END`); guard blocks are never routed | function node | `on_tool_error` (function nodes only) |
 | An unexpected route value | `DEFAULT` edge, or enum + `validate` checks | edges | `DEFAULT_ROUTE` |
 
 ## Guard protocol
 
-A guard is any command, usually a Python script, listed under `guards.before` or `guards.after`:
+A guard is any command, usually a Python script, listed under `guards.before` or `guards.after` (a `guards.transform` command uses the same stdin payload with `"phase": "transform"` but must print `{"output": ...}`; see below):
 
-- stdin: `{"node": "<id>", "phase": "before"|"after", "inputs": {...}, "output": ..., "state": {...}, "caller_cwd": "<abs path>"}` (`output` for `after` only)
+- stdin: `{"node": "<id>", "phase": "before"|"after", "inputs": {...}, "output": ..., "state": {...}, "caller_cwd": "<abs path>"}` (`output` for `after` only; before-guards on an llm node also get `instruction`, on a human node `prompt`, both interpolated)
 - `caller_cwd` is the absolute cwd where the user ran `start`; the script itself runs with cwd = the `workflow.json` directory, so resolve relative paths against `caller_cwd`. The env vars `FLOW_CALLER_CWD` and `FLOW_RUN_DIR` carry the same information
 - exit 0: pass
 - nonzero exit: block, and stderr is the reason shown to the caller
@@ -35,7 +39,7 @@ Outcomes:
 | after | llm / human | `rejected`; Claude sees the reason and may resubmit, up to `max_retries` |
 | after | function | `blocked` |
 
-Guards run in order; the first failure wins. Write the reason so that Claude (for llm after-guards) or the user can act on it: say what is wrong and what to change.
+Guards run in order: `guards_all` first, then the node's own; the first failure wins. Write the reason so that Claude (for llm after-guards) or the user can act on it: say what is wrong and what to change.
 
 ## Writing good guards
 
@@ -56,6 +60,16 @@ Guards run in order; the first failure wins. Write the reason so that Claude (fo
 ```
 
 `act`'s before-guard receives `confirmation` and any prior check results in `inputs` and blocks unless the human approved and the checks passed. `validate` rejects a `side_effect` node that has neither the before-guard nor a human node on every path to it.
+
+### Normalize an output (`guards.transform`)
+
+Use a transform for changes a script can make with no judgment: trimming, canonicalizing (key order, casing of an enum-like field, date format), redacting secret patterns you can name by regex. Do not use it to repair semantically wrong LLM output: that stays an after-guard that rejects, so the model retries. A transform never overrides a failing guard, since after-guards run on the transformed output.
+
+```json
+"guards": {"transform": [["python3", "scripts/redact_secrets.py"]], "after": [["python3", "scripts/no_placeholders.py"]]}
+```
+
+The script reads the after-guard payload and prints `{"output": <new output>}`. It fails closed (nonzero exit, bad JSON, or no `output` key rejects an llm/human output and blocks a function node), and the result must still match `output_schema`. The trace records only hashes of the output before and after each transform. Honest limits: redaction by pattern misses secrets it does not name, and a transform changes what the model wrote, so keep each one small and test it (including the no-op case).
 
 ### Constrain an llm node's output
 
@@ -102,3 +116,36 @@ Before presenting a design to the user, check:
 - [ ] Every llm node has `additionalProperties: false` and bounded strings.
 - [ ] Every guard fails closed, and each has a unit test for the block case.
 - [ ] No important rule lives only in an `instruction`.
+
+## Limits of `tool_policy`
+
+- Scope is the session: once the skill has been invoked, its frontmatter hooks stay active for the rest of the session, not only during the run. The generated `tool_guard.py` therefore passes (exit 0) whenever no run is active (none started, done, blocked, failed).
+- Subagents are not covered: tool calls made by a subagent did not trigger the hook (Claude Code 2.1.353, one observation).
+- If Claude never starts a run, the hook enforces nothing. The runtime protocol, not the hook, is what makes Claude start one.
+- Without `onFailure: block` a missing, crashing or timed-out hook fails open. `scaffold` always emits it. Verified on 2.1.353: with it, a missing script, exit 1, exit 127 and a timeout all fail closed; without it, all four fail open.
+- `${CLAUDE_PLUGIN_ROOT}` expanding to the skill directory in a standalone skill is undocumented behavior (`${CLAUDE_SKILL_DIR}` does not expand in hook commands). Re-check after Claude Code upgrades.
+- `disallowed-tools` applies while the skill is active; `allowed-tools` only pre-approves. On 2.1.353 `disallowed-tools` denied the tool while the skill was active but did not persist to a separate later invocation.
+- Verified on Claude Code 2.1.353 (standalone skill, `claude -p`, one real MCP server): PreToolUse fires for `mcp__<server>__<tool>`; a deny rule with the matcher `mcp__.*` blocks the call (exit 2, shown to the model as an error); editing a rule in the skill's `workflow.json` took effect on the next run without re-scaffolding, because `tool_guard.py` reads `workflow.json` at run time.
+- Untested: subagent calls (not covered in 1 observed run), interactive mode, behavior after context compaction, and other Claude Code versions.
+
+### Cleanup on failure (`on_error`)
+
+```
+fetch (function, on_error: cleanup) -> process -> END
+cleanup (function, inputs: [last_error]) -> END
+```
+
+If `fetch` fails (cannot run, nonzero exit, bad JSON, schema violation), the runtime stores `{"node", "reason"}` in `last_error` and runs `cleanup`, which can notify, remove partial output, and end with a routed status. Guards stay out of this path: a guard block is enforcement and always ends the run `blocked`. `on_error` exists only on function nodes; an llm node's bad output is handled by `max_retries`. A failing handler ends the run `failed` (no chaining).
+
+### LLM-as-judge
+
+```
+draft (llm, max_visits: 3) -> judge (llm, route_by: verdict) -pass-> next
+                                                             -fail-> draft
+```
+
+- `judge` is a separate llm node, never the author of the draft. Its `output_schema` is `{verdict: enum pass|fail, reasons: string}` with `route_by: "verdict"`; the routed edges send `pass` forward and `fail` back to `draft`.
+- The verdict must be an enum so that `validate` can check the routes and the runtime can route on it. Free-text judgments cannot be routed.
+- Bound the loop with `max_visits` on the draft (and make `reasons` an input of `draft` so the revision can use them). When the bound is hit the run ends `failed` instead of looping forever.
+- A judge is advice-grade: it is another LLM and can be wrong or flattered. It never replaces a guard or a human gate before an irreversible action. Put the deterministic checks in guards, and keep a human node plus a before-guard in front of any `side_effect` node.
+- See `assets/examples/judge-loop/`.

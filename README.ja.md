@@ -26,6 +26,14 @@ Claude Code などのエージェント向けに作成した自作スキル集�
 | Session state | `.flow-run/` の実行状態 |
 | `adk eval` の trajectory（EXACT / IN_ORDER / ANY_ORDER） | `flow.py check-trace` と `trace.jsonl` |
 
+生成されるスキルが使えるガードレール:
+
+- **グローバルガード**（`guards_all`）: すべてのノードで、ノード固有のガードより先に実行される。
+- **ツールポリシー**: スキル単位の PreToolUse フックで、Claude 自身のツール・MCP 呼び出しを拒否・制限する。制限として、ノード単位ではなくセッション単位で効き、サブエージェントのツール呼び出しは対象外。
+- **`on_error`**: 失敗した function ノードをクリーンアップ用ハンドラへ振り分ける。ガードのブロックは強制のままで、振り分けない。
+- **LLM-as-judge**: パターンとして用意している。judge の llm ノードが判定の enum を返し、上限付きの修正ループがそれに従う。
+- **出力変換**（`guards.transform`）: after ガードの前に、出力を決定的に正規化する（トリム、正準化、既知パターンのマスク）。内容が誤っている場合は修復せず reject する。
+
 流れは、Intake → Decompose → Design（検証と Mermaid 図、ユーザーの承認） → Build（雛形生成） → Verify（単体テスト、evals、トレース）の順。
 
 詳細は [adk-mapping.md](skills/skill-architect/references/adk-mapping.md)、例は [release-notes](skills/skill-architect/assets/examples/release-notes/) を参照。

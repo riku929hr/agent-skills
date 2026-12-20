@@ -26,6 +26,14 @@ Many skills need real agent design: multi-step flows, guardrails, human approval
 | Session state | run state in `.flow-run/` |
 | `adk eval` trajectory (EXACT / IN_ORDER / ANY_ORDER) | `flow.py check-trace` and `trace.jsonl` |
 
+Guardrails the generated skill can use:
+
+- **Global guards** (`guards_all`) run on every node, before its own guards.
+- **Tool policy** denies or restricts Claude's own tool and MCP calls via a skill-scoped PreToolUse hook. Limits: it applies to the session rather than a node, and subagent tool calls are not covered.
+- **`on_error`** routes a failing function node to a cleanup handler; guard blocks stay enforcement and are never routed.
+- **LLM-as-judge** is a pattern: a judge llm node returns a verdict enum, and a bounded revise loop reacts to it.
+- **Output transforms** (`guards.transform`) deterministically normalize an output (trim, canonicalize, redact known patterns) before the after-guards; wrong content is still rejected, not repaired.
+
 The flow is: Intake → Decompose → Design (validate + Mermaid diagram, user approval) → Build (scaffold) → Verify (unit tests, evals, trace).
 
 See [adk-mapping.md](skills/skill-architect/references/adk-mapping.md) for details and [release-notes](skills/skill-architect/assets/examples/release-notes/) for an example.

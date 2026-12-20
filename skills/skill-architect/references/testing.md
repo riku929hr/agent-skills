@@ -24,7 +24,16 @@ What to cover:
 - **Guard**: a payload that must pass (exit 0), each payload that must block (nonzero exit and a useful stderr reason), and a malformed or empty payload (must block, because guards fail closed).
 - **Side-effect function node**: test against a fake or a temporary directory, never the real target.
 
+- **Tool policy** (only when `tool_policy` has rules): `scaffold` creates `tests/test_tool_guard.py` with smoke tests (no run passes, active run plus denied tool exits 2, corrupt `status.json` exits 2). Extend them with one case per rule, including node-specific and `path_regex` rules.
+
+- **Transform** (`guards.transform`): `scaffold` creates a stub that echoes the output as `{"output": ...}` and a test file. Cover a changing input, an input that stays unchanged (`changed: false`), a malformed payload (nonzero exit), and that the result still satisfies `output_schema`. At run level, assert on `output_transformed` events in the trace (hashes, never content) and that state holds the transformed value; see `tests/test_transform.py`.
+- **Tool guard**: `tests/test_tool_guard.py` in this skill shows the pattern: write a fake `status.json` run directory, pipe a PreToolUse payload to `hooks/tool_guard.py`, and assert exit 0 or 2 and the stderr reason.
+- **`on_error`**: build a tiny workflow in a temp dir whose function node fails (nonzero exit, bad JSON, schema violation), run `start` / `next`, and assert the `error_routed` trace event, `last_error` in state, the handler's output, and that guard blocks are not routed. Include a parallel branch to show it keeps running (`tests/test_on_error_and_judge.py`).
+- **Judge loop**: `assets/examples/judge-loop/` is an llm worker plus an llm judge with a routed revise loop bounded by `max_visits`; test it by playing both llm nodes with scripted outputs (pass on the second try, and exhaustion ending `failed`).
+
 Call the scripts the way the runtime does: a subprocess with a JSON payload on stdin.
+
+Manual self-check for `tool_policy` (the hook cannot be unit-tested end to end): start Claude Code in a scratch project, invoke the skill, start a run, then ask Claude to use a forbidden tool while the matching node is awaiting. Expect the call to be blocked with the rule's `reason`. Then finish the run and confirm the same tool is allowed again.
 
 ## Layer 3: workflow evals
 

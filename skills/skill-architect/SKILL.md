@@ -20,6 +20,7 @@ ADK is a design method here. Do not install ADK, call Gemini, or ask for API key
 | `references/testing.md` | Phase 5: unit tests, evals format, running `check-trace` |
 | `references/adk-mapping.md` | The user asks why it is built this way, or you need the ADK concept behind a component |
 | `assets/examples/release-notes/` | You want a working example (parallel branch, join, loop, human gate, guarded side effect) |
+| `assets/examples/judge-loop/` | You want the LLM-as-judge pattern: draft, separate judge, bounded revise loop |
 
 ## Phase 1: Intake
 
@@ -49,6 +50,8 @@ Rules of thumb:
 
 - Anything that drives routing must be an enum or a boolean in the `output_schema`, never free text.
 - Map every risk from the brief to a guard (before/after) or a human node. Read `references/guardrails.md` for the patterns. A risk with no mapping is a design gap.
+- A rule that must hold on every node goes in top-level `guards_all`, not copied onto each node. To inspect the text Claude will see, use a before-guard on the llm/human node (its payload has `instruction` / `prompt`).
+- Output that is correct but needs mechanical normalization (trim, canonical form, redacting known patterns) can use a node-level `guards.transform`; wrong content is never fixed there, it stays a rejecting after-guard.
 - Bound every loop: it needs a routed (conditional) edge and `max_visits` on a node in the cycle.
 - Independent steps become parallel branches; a node that needs all of them is a `join`.
 
@@ -62,7 +65,8 @@ Rules of thumb:
    - a node table: id, type, purpose, output, guards
    - the list of guardrails (each risk and the guard or human gate that covers it)
    - the loop bounds (`max_visits`, `max_retries`)
-5. Ask for approval or changes. Revise and re-validate until approved.
+5. If Claude itself might call a tool or MCP server that the guards cannot see (writing files, `mcp__*`), add `tool_policy` (rules plus hook, `disallowed_tools`); see `references/workflow-spec.md` and the limits in `references/guardrails.md`.
+6. Ask for approval or changes. Revise and re-validate until approved.
 
 **Do not scaffold before the user approves the design.**
 
@@ -72,7 +76,7 @@ Rules of thumb:
 2. Scaffold it: `python3 scripts/flow.py scaffold workflow.json <out_dir>`. It creates `SKILL.md`, `workflow.json`, `scripts/flow.py`, stub scripts for every function node and guard, pytest stubs, and `evals/evals.json`. It never overwrites existing files unless `--force`.
 3. Implement every function-node script and guard. The protocol is JSON on stdin and JSON on stdout (guards: exit 0 to pass, nonzero with the reason on stderr to block). Make function nodes deterministic and guards fail closed.
 4. Refine each `llm` node's `instruction` in `workflow.json`: say what to look at and what each output field means. The generated `SKILL.md` is derived from `workflow.json`, so keep the two consistent. Re-run `scaffold --force` only if nobody has hand-edited the generated files.
-5. Replace the `description` placeholder in the generated `SKILL.md` with a real one: what the skill does, when to use it, and trigger phrases. If `lang` is `ja`, write the description in Japanese and include trigger phrases in both English and Japanese.
+5. The generated `SKILL.md` `description` is the workflow `description` followed by a `TODO:` marker. Replace the marker with when to use the skill and trigger phrases (the description must contain no TODO before you finish). If `lang` is `ja`, write the description in Japanese and include trigger phrases in both English and Japanese.
 
 ## Phase 5: Verify
 
@@ -80,7 +84,7 @@ Read `references/testing.md` first. Three layers, all required.
 
 1. **Unit tests** (deterministic): fill in the pytest stubs so every function node and every guard has real cases (valid input, invalid input, edge case). Run them with
    `uv run --with pytest pytest <out_dir>/tests`; if `uv` is not installed, use `python3 -m pytest <out_dir>/tests`.
-2. **Static design check**: `python3 <out_dir>/scripts/flow.py validate <out_dir>/workflow.json` must report ok.
+2. **Static design check**: `python3 <out_dir>/scripts/flow.py validate <out_dir>/workflow.json` must report ok. Also `grep -n TODO <out_dir>/SKILL.md` must show nothing in the frontmatter.
 3. **Workflow evals**: write at least 3 evals in `<out_dir>/evals/evals.json`:
    - the happy path
    - a guard block or a human rejection
@@ -123,4 +127,5 @@ Exit codes: 0 ok, 1 usage or validation error, 2 output rejected (retry), 3 bloc
 - A failing after-guard yields `rejected` on `llm`/`human` nodes (Claude sees the reason and may resubmit up to `max_retries`; exit 2) but `blocked` on `function` nodes (exit 3). A before-guard always yields `blocked`.
 - `scaffold --force` overwrites hand-edited scripts, tests, and `SKILL.md`. Do not use it after hand-editing.
 - The generated `SKILL.md` is derived from `workflow.json`. To change an `instruction` or `prompt`, edit `workflow.json`.
+- `tool_policy` hooks are session-wide once the skill is invoked (they pass when no run is active), do not cover subagents, and rely on the undocumented `${CLAUDE_PLUGIN_ROOT}` expansion. Tell the user these limits.
 - Before reporting "tests pass", check that no stub TODO tests remain. Stubs fail on purpose (`pytest.fail`).

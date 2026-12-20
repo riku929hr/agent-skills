@@ -53,7 +53,7 @@ All nodes accept: `description`, `inputs`, `output_key`, `output_schema`, `route
 | `max_retries` | `llm`, `human` | How many times an output may be rejected and resubmitted before `failed` (default 2: the third rejection fails the node) |
 | `join` | any with 2+ incoming edges | Wait until all predecessors that are still active in this run have completed |
 | `side_effect` | `function` only | The node changes the outside world. `validate` requires a before-guard, or a human node on every path to it |
-| `guards` | all | `{"before": [cmd, ...], "after": [cmd, ...]}` where each `cmd` is a command list |
+| `guards` | all | `{"before": [cmd, ...], "after": [cmd, ...], "transform": [cmd, ...]}` where each `cmd` is a command list. `transform` is node-level only (not in `guards_all`) |
 
 ### function
 
@@ -69,6 +69,28 @@ All nodes accept: `description`, `inputs`, `output_key`, `output_schema`, `route
 ```
 
 The runtime runs `command` itself. stdin is `{"node": "<id>", "inputs": {key: value}, "caller_cwd": "<abs path>"}`; stdout must be JSON. A nonzero exit, invalid JSON, or an `output_schema` violation sets the run to `failed`. `python3` / `python` is replaced by the interpreter running `flow.py`. A function node must be deterministic for the same inputs.
+
+#### `guards.transform`
+
+An optional `"transform": [cmd, ...]` under a node's `guards` (any node that produces an output) normalizes the output deterministically. Order of events when an output arrives (llm/human via `complete`, function after it runs): `output_schema` check -> transforms in order -> re-validation against `output_schema` -> `guards_all.after` and the node's `after` guards -> write to state.
+
+- Each transform gets the after-guard payload with `"phase": "transform"` (`node`, `inputs`, `output`, `state`, `caller_cwd`; `output` is the result of the previous transform) and must exit 0 and print `{"output": <new output>}`. That value replaces the output for the next transform.
+- Fail closed: a nonzero exit, a timeout, stdout that is not JSON, or JSON without an `output` key is handled like a failing after-guard: `rejected` on llm/human nodes (counts against `max_retries`), `blocked` on function nodes. A transformed output that no longer satisfies `output_schema` is rejected on llm/human nodes and ends a function node `failed`.
+- After-guards see the transformed output, and the transformed output is what lands in state and drives routing. A transform never overrides a failing guard: if an after-guard rejects, the node is rejected or blocked as usual.
+- Transform failures on a function node are not routed by `on_error` (they are enforcement, like guard blocks).
+- Trace: one `output_transformed` event per transform with `node`, `guard`, `duration_ms`, `changed` and `before_sha256` / `after_sha256` (sha256 of the canonical JSON: sorted keys, compact separators). Content is never traced. `report` lists transforms in the Guards table with phase `transform`.
+- Not available in `guards_all`, and `before` / `after` guards keep ignoring stdout.
+
+#### `on_error`
+
+An optional `"on_error": "<node-id>"` on a function node routes a failure to a handler instead of ending the run `failed`. It applies when the command cannot run, exits nonzero, prints invalid JSON, or violates `output_schema`. The runtime then writes `{"node": "<failing id>", "reason": "<text>"}` into state key `last_error`, traces `error_routed` (node, handler, reason), and activates the handler. The failing node's normal out-edges are not activated, and its `output_key` is not written.
+
+- `last_error` must be declared in `state` whenever any `on_error` exists. The handler lists it in `inputs` to read it.
+- The handler must be a `function` node (not the failing node, no `join`) and is otherwise a normal node: give it edges to `END` or elsewhere. `validate` treats `on_error` as an edge from the node to the handler, so the handler counts as reachable and a cycle through it still needs a routed edge and a `max_visits` node.
+- Guard blocks are not routed. A before-guard or after-guard block still ends the run `blocked`, because guards are enforcement. Only function failures are routed. `on_error` is rejected on llm and human nodes.
+- No chaining: if the handler itself fails, the run ends `failed`. `validate` rejects a handler that has its own `on_error`.
+- If other parallel branches are still active when the error is routed, they keep running.
+- Pattern: notify or clean up, then end with a routed status, for example `gather --on_error--> cleanup -> END`, where `cleanup` reads `last_error` and reports it.
 
 The command runs with cwd = the directory of `workflow.json`, so it cannot tell where the user invoked the skill. `caller_cwd` is the absolute cwd at the time `start` ran. It is stored in `status.json` (not in workflow state), so later `next` / `complete` calls from other directories see the same value. Resolve relative user paths (such as a `repo_path` input) against it. The same value is exported as env var `FLOW_CALLER_CWD`, and the run directory as `FLOW_RUN_DIR`.
 
@@ -144,7 +166,7 @@ A loop is a back-edge. `validate` requires, for every cycle:
 {"node": "publish", "phase": "before", "inputs": {}, "output": null, "state": {}, "caller_cwd": "/abs/path"}
 ```
 
-`output` is present for `after` only. `caller_cwd` and the env vars `FLOW_CALLER_CWD` / `FLOW_RUN_DIR` are the same as for function nodes (guards run with cwd = the `workflow.json` directory). Exit 0 passes; any nonzero exit blocks, with stderr as the reason. A guard that cannot start (missing script, timeout) also blocks (fail closed).
+`output` is present for `after` only. For `before` guards two more keys carry the text Claude is about to see, so a guard can inspect or stop it before it is handed out: `instruction` on `llm` nodes and `prompt` on `human` nodes, both already interpolated with the current state (the same text `next` returns in the task). The keys that existed before (`node`, `phase`, `inputs`, `output`, `state`, `caller_cwd`) are unchanged. `caller_cwd` and the env vars `FLOW_CALLER_CWD` / `FLOW_RUN_DIR` are the same as for function nodes (guards run with cwd = the `workflow.json` directory). Exit 0 passes; any nonzero exit blocks, with stderr as the reason. A guard that cannot start (missing script, timeout) also blocks (fail closed).
 
 | Guard phase | Node type | On block |
 | --- | --- | --- |
@@ -152,7 +174,36 @@ A loop is a back-edge. `validate` requires, for every cycle:
 | after | `llm`, `human` | output `rejected` with the reason; the caller may retry up to `max_retries` |
 | after | `function` | run `blocked` |
 
+### Global guards (`guards_all`)
+
+An optional top-level `guards_all` has the same shape as a node's `guards`: `{"before": [cmd, ...], "after": [cmd, ...]}`. It applies to every node (the ADK Plugins analogue). For each phase the runtime runs `guards_all` first, then the node's own guards, in order; the first failure stops the chain and blocks (or rejects) exactly as a node guard would. The payload is the same as for node guards. `validate` rejects a `guards_all` that is not an object, has keys other than `before` / `after`, or holds anything but non-empty string lists. A non-empty `guards_all.before` satisfies the rule that a `side_effect` node needs a before-guard.
+
+Every `guard_passed` / `guard_blocked` event carries `scope`: `global` for `guards_all`, `node` for the node's own guards. `report` marks global guards in the Guards table with `[global]` (`[全体]` for `lang: ja`) in front of the guard name.
+
 See `guardrails.md` for when to use which.
+
+### Tool policy (`tool_policy`)
+
+Optional top-level object that restricts the tools Claude itself calls (Write, Bash, MCP tools, ...). Guards cannot see those calls; this can.
+
+```json
+"tool_policy": {
+  "disallowed_tools": ["WebFetch"],
+  "allowed_tools": ["Read"],
+  "hooks": { "matcher": "Write|Edit|mcp__.*" },
+  "rules": [
+    { "node": "draft_email", "tools": "mcp__.*", "action": "deny", "reason": "No MCP while drafting" },
+    { "node": "*", "tools": "Bash", "path_regex": "rm\\s+-rf", "action": "deny", "reason": "No rm -rf" }
+  ]
+}
+```
+
+- `disallowed_tools` / `allowed_tools`: lists of strings; an empty list is valid and the same as omitting the key (no frontmatter key emitted). Emitted by `scaffold` as the `disallowed-tools` / `allowed-tools` frontmatter lists of the generated `SKILL.md`. `disallowed-tools` denies the tool while the skill is active; `allowed-tools` only pre-approves (no enforcement).
+- `hooks.matcher`: regex on the tool name for the PreToolUse hook entry (default `Write|Edit|mcp__.*` when `rules` exist). The hook command is `python3 "${CLAUDE_PLUGIN_ROOT}/hooks/tool_guard.py"`, `timeout: 10`, `onFailure: block` (without it a crashing hook fails open).
+- `rules` (only emitted/enforced when present): `node` is `"*"` or an `llm` / `human` node id; the rule applies when that node is in the run's `awaiting` list. `tools` is a regex matched with `re.fullmatch` on the tool name. `action` is `deny` only; `reason` is printed to stderr and shown to Claude. Optional `path_regex` is matched with `re.search` against `tool_input.file_path` (Write/Edit) or `tool_input.command` (Bash); the rule applies only if it matches.
+- `scripts/tool_guard.py` is copied to `<skill>/hooks/tool_guard.py` together with `tests/test_tool_guard.py`. At run time it finds the run via `$FLOW_RUN_DIR`, else `<CLAUDE_PROJECT_DIR or hook cwd>/.flow-run/<name>/status.json`. No run, or status other than `running` / `awaiting` (done, blocked, failed): exit 0. Active run with unreadable `status.json` or `workflow.json`: exit 2 (fail closed). A matching deny rule: exit 2.
+- Limits: the hook is session-wide once the skill was invoked, does not cover subagents, and `${CLAUDE_PLUGIN_ROOT}` expanding in a standalone skill is undocumented (verified on Claude Code 2.1.353). See `guardrails.md`.
+- `validate` rejects a non-object `tool_policy`, unknown keys, non-string lists, regexes that do not compile, a `node` that is not `"*"` or an existing llm/human node, an `action` other than `deny`, and a missing `reason`.
 
 ## Schema subset
 
@@ -174,8 +225,8 @@ Event details:
 
 | Event | Extra fields |
 | --- | --- |
-| `guard_passed` | `phase` (`before` or `after`), `guard` (script path, or the joined command), `duration_ms` |
-| `guard_blocked` | `phase`, `guard`, `duration_ms`, `reason`. An after-guard that rejects an llm output also records this, then `output_rejected` |
+| `guard_passed` | `phase` (`before` or `after`), `scope` (`global` or `node`), `guard` (script path, or the joined command), `duration_ms` |
+| `guard_blocked` | `phase`, `scope`, `guard`, `duration_ms`, `reason`. An after-guard that rejects an llm output also records this, then `output_rejected` |
 | `node_completed` | `output_key`, and `duration_ms` for function nodes |
 | `routed` | `route` (the routing value), `targets` |
 
@@ -228,6 +279,6 @@ A minimal two-node workflow:
 
 ## What `validate` checks
 
-Errors (exit 1): malformed fields (including a `lang` other than `en` / `ja`); reserved ids; edge endpoints that do not exist; START without out-edges; nodes unreachable from START; nodes from which END is unreachable; cycles without a routed edge or without a `max_visits` node; routed out-edges without `route_by`; routes outside a declared enum or boolean; missing `instruction` / `output_key` / `output_schema` (llm), `command` (function), `prompt` / `options` (human); undeclared state keys; inputs never written before the node on any path; `side_effect` nodes without a before-guard or a human gate; joins with fewer than two incoming edges.
+Errors (exit 1): malformed fields (including a `lang` other than `en` / `ja`); reserved ids; edge endpoints that do not exist; START without out-edges; nodes unreachable from START; nodes from which END is unreachable; cycles without a routed edge or without a `max_visits` node; routed out-edges without `route_by`; routes outside a declared enum or boolean; missing `instruction` / `output_key` / `output_schema` (llm), `command` (function), `prompt` / `options` (human); undeclared state keys; inputs never written before the node on any path; `side_effect` nodes without a before-guard or a human gate; joins with fewer than two incoming edges; a malformed `tool_policy` (see above); a malformed `guards` (phases other than `before` / `after` / `transform` on a node, `before` / `after` only in `guards_all`, or a non-list of commands); a malformed `on_error` (not on a function node, handler missing, not a function, the node itself, a join, itself carrying `on_error`, or `last_error` not declared in state).
 
 Warnings: enum values with no edge and no `DEFAULT`; routing on a field without an `output_schema`; text that references a state key missing from `inputs`; missing `description`.
