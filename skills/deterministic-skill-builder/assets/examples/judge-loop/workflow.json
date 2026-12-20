@@ -1,0 +1,50 @@
+{
+  "name": "judge-loop",
+  "description": "Draft a one-line product tagline, have a separate judge review it, revise up to three times, then write the result file.",
+  "state": {
+    "product": {"description": "Product to write a tagline for", "initial": true, "schema": {"type": "string", "minLength": 1}},
+    "draft": {"description": "Current tagline draft", "schema": {"type": "object"}},
+    "judgment": {"description": "Judge verdict on the draft", "schema": {"type": "object"}},
+    "result": {"description": "Where the tagline was written", "schema": {"type": "object"}}
+  },
+  "nodes": {
+    "draft": {
+      "type": "llm",
+      "description": "Write a one-line tagline; on later visits address the judge's reasons.",
+      "inputs": ["product", "judgment"],
+      "output_key": "draft",
+      "instruction": "Write a one-line tagline (max 80 characters) for {product}. If `judgment` holds reasons from an earlier review, fix every one of them.",
+      "output_schema": {"type": "object", "additionalProperties": false, "required": ["tagline"], "properties": {
+        "tagline": {"type": "string", "minLength": 1, "maxLength": 80}
+      }},
+      "max_visits": 3
+    },
+    "judge": {
+      "type": "llm",
+      "description": "Independent review of the tagline (advice-grade, not a guard).",
+      "inputs": ["product", "draft"],
+      "output_key": "judgment",
+      "instruction": "You are a reviewer, not the author. Judge whether the tagline in {draft} is clear, specific to {product}, and free of clichés. Answer pass or fail and give short reasons.",
+      "output_schema": {"type": "object", "additionalProperties": false, "required": ["verdict", "reasons"], "properties": {
+        "verdict": {"enum": ["pass", "fail"]},
+        "reasons": {"type": "string", "minLength": 1}
+      }},
+      "route_by": "verdict"
+    },
+    "write_result": {
+      "type": "function",
+      "description": "Write the approved tagline to tagline.txt in the caller's directory.",
+      "inputs": ["draft"],
+      "output_key": "result",
+      "output_schema": {"type": "object", "required": ["path"], "properties": {"path": {"type": "string"}}},
+      "command": ["python3", "scripts/write_result.py"]
+    }
+  },
+  "edges": [
+    {"from": "START", "to": "draft"},
+    {"from": "draft", "to": "judge"},
+    {"from": "judge", "to": "write_result", "route": "pass"},
+    {"from": "judge", "to": "draft", "route": "fail"},
+    {"from": "write_result", "to": "END"}
+  ]
+}
