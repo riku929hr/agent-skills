@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """flow.py - deterministic workflow runtime and design tooling for agent skills.
 
-Emulates the graph Workflow runtime of Google ADK 2.x (nodes + routed edges,
+Inspired by the graph workflow concepts of Google ADK 2.x (nodes + routed edges,
 START/END, DEFAULT route, fan-out/join, bounded loops, callbacks as guards,
-trajectory evaluation) with the Python standard library only.
+trajectory evaluation), implemented with the Python standard library only.
+Not API-compatible with ADK; contains no ADK code; not affiliated with or
+endorsed by Google.
 
 Design tooling:  validate | mermaid | scaffold
 Runtime:         start | next | complete | status | trace | check-trace | report

@@ -9,7 +9,7 @@ Turn a complex task into a Claude Agent Skill whose control flow is **determinis
 
 How the generated skill works: its `SKILL.md` tells Claude to loop `flow.py next` and `flow.py complete`. The runtime decides ordering, routing, loop bounds, and guardrails. It runs deterministic **function** nodes itself, and hands only **llm** (judgment) and **human** (confirmation) nodes to Claude. Every step lands in `trace.jsonl`, so a run's trajectory can be tested.
 
-ADK is a design method here. Do not install ADK, call Gemini, or ask for API keys.
+ADK is a design method here. Do not install ADK, call Gemini, or ask for API keys. This skill contains no ADK code and is not affiliated with or endorsed by Google.
 
 ## References (read when needed)
 

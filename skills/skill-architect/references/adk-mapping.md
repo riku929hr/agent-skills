@@ -1,6 +1,6 @@
 # Mapping Google ADK 2.x concepts to the generated skill
 
-ADK is used as a **design method** only. Nothing here installs ADK, calls Gemini, or needs an API key. The generated skill emulates the parts of ADK 2.x that make behavior predictable, using `scripts/flow.py` (Python standard library) and Claude as the only model.
+ADK is used as a **design method** only. Nothing here installs ADK, calls Gemini, or needs an API key. This project contains no ADK code, is not API-compatible with ADK, and is not affiliated with or endorsed by Google. The generated skill emulates the parts of ADK 2.x that make behavior predictable, using `scripts/flow.py` (Python standard library) and Claude as the only model.
 
 ## Why this method
 
