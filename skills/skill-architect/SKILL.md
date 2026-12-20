@@ -127,5 +127,5 @@ Exit codes: 0 ok, 1 usage or validation error, 2 output rejected (retry), 3 bloc
 - A failing after-guard yields `rejected` on `llm`/`human` nodes (Claude sees the reason and may resubmit up to `max_retries`; exit 2) but `blocked` on `function` nodes (exit 3). A before-guard always yields `blocked`.
 - `scaffold --force` overwrites hand-edited scripts, tests, and `SKILL.md`. Do not use it after hand-editing.
 - The generated `SKILL.md` is derived from `workflow.json`. To change an `instruction` or `prompt`, edit `workflow.json`.
-- `tool_policy` hooks are session-wide once the skill is invoked (they pass when no run is active), do not cover subagents, and rely on the undocumented `${CLAUDE_PLUGIN_ROOT}` expansion. Tell the user these limits.
+- `tool_policy` hooks are session-wide once the skill is invoked (they pass when no run is active), do not cover subagents, and rely on the undocumented `${CLAUDE_PLUGIN_ROOT}` expansion; the `.flow-run` protection is best-effort (not a security boundary: recommend the user's own permission rules for irreversible actions). Tell the user these limits.
 - Before reporting "tests pass", check that no stub TODO tests remain. Stubs fail on purpose (`pytest.fail`).

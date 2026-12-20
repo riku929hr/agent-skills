@@ -20,7 +20,7 @@ import flow  # noqa: E402
 POLICY = {
     "disallowed_tools": ["WebFetch"],
     "allowed_tools": ["Read"],
-    "hooks": {"matcher": "Write|Edit|mcp__.*"},
+    "hooks": {"matcher": "Write|Edit|Bash|mcp__.*"},
     "rules": [
         {"node": "review", "tools": "Write|Edit", "action": "deny", "reason": "no writes during review"},
         {"node": "*", "tools": "mcp__.*", "action": "deny", "reason": "no MCP"},
@@ -107,7 +107,7 @@ def test_scaffold_emits_frontmatter_keys(tmp_path):
     assert '\nallowed-tools:\n  - "Read"' in fm
     assert '\ndisallowed-tools:\n  - "WebFetch"' in fm
     assert "  PreToolUse:" in fm
-    assert '- matcher: "Write|Edit|mcp__.*"' in fm
+    assert '- matcher: "Write|Edit|Bash|mcp__.*"' in fm
     assert 'command: "python3 \\"${CLAUDE_PLUGIN_ROOT}/hooks/tool_guard.py\\""' in fm
     assert "timeout: 10" in fm and "onFailure: block" in fm
 
@@ -117,14 +117,14 @@ def test_scaffold_frontmatter_is_valid_yaml_when_pyyaml_available(tmp_path):
     data = yaml.safe_load(frontmatter(scaffold(tmp_path, with_policy()) / "SKILL.md"))
     hook = data["hooks"]["PreToolUse"][0]
     assert data["allowed-tools"] == ["Read"] and data["disallowed-tools"] == ["WebFetch"]
-    assert hook["matcher"] == "Write|Edit|mcp__.*"
+    assert hook["matcher"] == "Write|Edit|Bash|mcp__.*"
     assert hook["hooks"][0] == {"type": "command", "command": 'python3 "${CLAUDE_PLUGIN_ROOT}/hooks/tool_guard.py"',
                                 "timeout": 10, "onFailure": "block"}
 
 
 def test_scaffold_default_matcher_and_no_hooks_without_rules(tmp_path):
     wf = with_policy({"rules": [{"node": "*", "tools": "Write", "action": "deny", "reason": "r"}]})
-    assert '- matcher: "Write|Edit|mcp__.*"' in frontmatter(scaffold(tmp_path, wf) / "SKILL.md")
+    assert '- matcher: "Write|Edit|NotebookEdit|Bash"' in frontmatter(scaffold(tmp_path, wf) / "SKILL.md")
     tmp2 = tmp_path / "b"
     tmp2.mkdir()
     out2 = scaffold(tmp2, with_policy({"disallowed_tools": ["Write"]}))
@@ -301,3 +301,174 @@ def test_description_is_workflow_description_plus_todo_and_valid_yaml(tmp_path, 
     assert data["description"].startswith('Release: sends "notes" to #ch and it\'s {tricky} - ok ')
     assert data["description"].endswith("。") or data["description"].endswith(".")
     assert marker in data["description"]
+
+
+# ---- matcher derivation and coverage ---------------------------------------
+
+def test_hook_matcher_semantics_exact_vs_regex():
+    m = flow.hook_matcher_matches
+    assert m("Write|Edit", "Write") and not m("Write|Edit", "WriteX")        # exact alternatives
+    assert m("Write, Edit", "Edit") and m("", "Anything") and m("*", "Bash")
+    assert not m("Edit", "NotebookEdit")                                     # exact: no substring match
+    assert m("mcp__.*", "mcp__a__b") and m("Edit.*", "EditFoo")              # regex search
+    assert m("(?:Edit)", "NotebookEdit")                                     # unanchored search
+
+
+def test_default_matcher_is_union_of_rules_with_bash():
+    policy = {"rules": [{"node": "*", "tools": "Bash", "action": "deny", "reason": "r"},
+                        {"node": "*", "tools": "Write|Task", "action": "deny", "reason": "r"},
+                        {"node": "*", "tools": "mcp__.*", "action": "deny", "reason": "r"},
+                        {"node": "*", "tools": "mcp__.*", "action": "deny", "reason": "r2"}]}
+    matcher = flow.build_hook_matcher(policy)
+    assert matcher == "Write|Edit|NotebookEdit|Bash|Task|(?:mcp__.*)"
+    re.compile(matcher)
+    for tool in ("Bash", "NotebookEdit", "Task", "mcp__x__y"):
+        assert flow.hook_matcher_matches(matcher, tool)
+
+
+def test_explicit_matcher_is_kept():
+    assert flow.build_hook_matcher({"hooks": {"matcher": "Foo"}, "rules": []}) == "Foo"
+
+
+def test_custom_matcher_not_covering_literal_rule_is_error():
+    wf = with_policy({"hooks": {"matcher": "Write|Edit"},
+                      "rules": [{"node": "*", "tools": "Bash|NotebookEdit", "action": "deny", "reason": "r"}]})
+    errs = errors_of(wf)
+    assert any("Bash, NotebookEdit" in e and "never reach the hook" in e for e in errs), errs
+
+
+def test_custom_matcher_covering_literal_rule_is_ok():
+    wf = with_policy({"hooks": {"matcher": "Write|Bash"},
+                      "rules": [{"node": "*", "tools": "Bash", "action": "deny", "reason": "r"}]})
+    assert errors_of(wf) == []
+
+
+def test_custom_matcher_with_regex_rule_warns_not_errors():
+    wf = with_policy({"hooks": {"matcher": "Write"},
+                      "rules": [{"node": "*", "tools": "mcp__.*", "action": "deny", "reason": "r"}]})
+    errs, warns = flow.validate_workflow(wf)
+    assert errs == [] and any("cannot prove" in w for w in warns), warns
+    ok = with_policy({"hooks": {"matcher": "Write|mcp__.*"},
+                      "rules": [{"node": "*", "tools": "mcp__.*", "action": "deny", "reason": "r"}]})
+    assert flow.validate_workflow(ok)[1] == [] or not any("cannot prove" in w for w in flow.validate_workflow(ok)[1])
+
+
+def test_scaffold_matcher_for_bash_notebook_rules_without_custom_matcher(tmp_path):
+    wf = with_policy({"rules": [{"node": "*", "tools": "NotebookEdit|Bash", "action": "deny", "reason": "r"}]})
+    fm = frontmatter(scaffold(tmp_path, wf) / "SKILL.md")
+    assert '- matcher: "Write|Edit|NotebookEdit|Bash"' in fm
+
+
+# ---- built-in .flow-run protection ------------------------------------------
+
+def test_builtin_denies_write_into_flow_run(tmp_path):
+    g = Guard(tmp_path)
+    g.set_status("done")
+    for tool, key in (("Write", "file_path"), ("Edit", "file_path"), ("NotebookEdit", "notebook_path")):
+        proc = g.call(tool, {key: str(g.run_dir / "status.json")})
+        assert proc.returncode == 2 and "built-in" in proc.stderr, tool
+    assert g.call("Write", {"file_path": ".flow-run/" + g.wf["name"] + "/state.json"}).returncode == 2
+    assert g.call("Write", {"file_path": "a/../.flow-run/" + g.wf["name"] + "/x"}).returncode == 2
+    assert g.call("Write", {"file_path": str(g.project / "notes.md")}).returncode == 0
+
+
+def test_builtin_denies_marker_write(tmp_path):
+    g = Guard(tmp_path)
+    g.set_status("running")
+    path = g.project / ".flow-run" / (".flow-active-" + g.wf["name"])
+    assert g.call("Write", {"file_path": str(path)}).returncode == 2
+
+
+def test_builtin_bash_mentioning_flow_run(tmp_path):
+    g = Guard(tmp_path)
+    g.set_status("done")
+    assert g.call("Bash", {"command": "rm -rf .flow-run"}).returncode == 2
+    assert g.call("Bash", {"command": "echo {} > .flow-run/x/status.json"}).returncode == 2
+    assert g.call("Bash", {"command": "python3 scripts/flow.py status --run-dir .flow-run/x"}).returncode == 0
+    assert g.call("Bash", {"command": "ls /tmp"}).returncode == 0
+    assert g.call("Bash", {"command": "python3 scripts/flow.py next; rm -rf .flow-run"}).returncode == 2
+
+
+def test_builtin_inactive_without_flow_run_dir(tmp_path):
+    g = Guard(tmp_path)  # no .flow-run directory at all
+    assert g.call("Bash", {"command": "rm -rf .flow-run"}).returncode == 0
+    assert g.call("Write", {"file_path": ".flow-run/x/status.json"}).returncode == 0
+
+
+def test_marker_active_but_status_missing_fails_closed(tmp_path):
+    g = Guard(tmp_path)
+    g.set_status("running")
+    (g.run_dir / "status.json").unlink()
+    (g.run_dir.parent / (".flow-active-" + g.wf["name"])).write_text("{}", encoding="utf-8")
+    proc = g.call("Read", {"file_path": "x"})
+    assert proc.returncode == 2 and "fail closed" in proc.stderr
+
+
+def test_no_marker_and_status_missing_passes(tmp_path):
+    g = Guard(tmp_path)
+    g.run_dir.parent.mkdir(parents=True)
+    assert g.call("Read", {"file_path": "x"}).returncode == 0
+
+
+def run_flow(*args, cwd):
+    return subprocess.run([sys.executable, str(FLOW), *args], capture_output=True, text=True, cwd=cwd)
+
+
+def test_flow_py_maintains_marker(tmp_path):
+    wf = example_wf()
+    (tmp_path / "wf").mkdir()
+    (tmp_path / "wf" / "workflow.json").write_text(json.dumps(wf), encoding="utf-8")
+    proc = run_flow("start", "--workflow", "wf/workflow.json", "--input", "repo_path=.", "--input", "version=1.0.0", cwd=tmp_path)
+    marker = tmp_path / ".flow-run" / (".flow-active-" + wf["name"])
+    assert proc.returncode in (0, 3), proc.stdout + proc.stderr
+    run = flow.Run(wf, tmp_path, tmp_path / ".flow-run" / wf["name"]).load()
+    assert marker.exists() == (run.st["status"] in ("running", "awaiting"))
+    run.st["status"] = "done"
+    run.save()
+    assert not marker.exists()
+
+
+def test_run_save_toggles_marker(tmp_path):
+    wf = example_wf()
+    run = flow.Run(wf, tmp_path, tmp_path / ".flow-run" / wf["name"])
+    run.dir.mkdir(parents=True)
+    run.state, run.st = {}, {"status": "awaiting"}
+    run.save()
+    marker = run.dir.parent / (".flow-active-" + wf["name"])
+    assert marker.exists()
+    run.st["status"] = "failed"
+    run.save()
+    assert not marker.exists()
+
+
+# ---- candidate extraction -----------------------------------------------------
+
+def test_path_regex_checks_notebook_path_and_url(tmp_path):
+    wf = with_policy({"rules": [{"node": "*", "tools": "NotebookEdit|WebFetch", "path_regex": "secret",
+                                 "action": "deny", "reason": "no secrets"}]})
+    g = Guard(tmp_path, wf)
+    g.set_status("running")
+    assert g.call("NotebookEdit", {"notebook_path": "/a/secret.ipynb", "new_source": "x"}).returncode == 2
+    assert g.call("WebFetch", {"url": "http://x/secret", "prompt": "p"}).returncode == 2
+    assert g.call("WebFetch", {"url": "http://x/ok", "prompt": "p"}).returncode == 0
+
+
+def test_path_regex_matches_any_candidate_including_unknown_fields(tmp_path):
+    g = Guard(tmp_path)
+    g.set_status("running")
+    assert g.call("Bash", {"file_path": "harmless", "command": "ls", "extra": "rm -rf /"}).returncode == 2
+    assert g.call("Bash", {"file_path": "harmless", "command": "ls"}).returncode == 0
+
+
+@pytest.mark.parametrize("tool_input", [{}, {"n": 1}, "str", ["rm -rf"], None])
+def test_path_regex_without_string_candidates_fails_closed(tmp_path, tool_input):
+    g = Guard(tmp_path)
+    g.set_status("running")
+    proc = g.call("Bash", tool_input)
+    assert proc.returncode == 2 and "fail closed" in proc.stderr
+
+
+def test_rule_without_path_regex_unaffected_by_missing_candidates(tmp_path):
+    g = Guard(tmp_path)
+    g.set_status("awaiting", ["review"])
+    assert g.call("Read", {}).returncode == 0

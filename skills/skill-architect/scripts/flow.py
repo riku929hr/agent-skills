@@ -37,7 +37,10 @@ SUBPROCESS_TIMEOUT = 60
 TOOL_POLICY_KEYS = ("allowed_tools", "disallowed_tools", "hooks", "rules")
 TOOL_RULE_KEYS = ("node", "tools", "action", "reason", "path_regex")
 NODE_GUARD_PHASES = ("before", "after", "transform")
-DEFAULT_HOOK_MATCHER = "Write|Edit|mcp__.*"
+BUILTIN_HOOK_TOOLS = ("Write", "Edit", "NotebookEdit", "Bash")  # needed by tool_guard's built-in .flow-run protection
+LITERAL_TOOLS_RE = re.compile(r"[A-Za-z0-9_]+(?:\|[A-Za-z0-9_]+)*")
+EXACT_MATCHER_RE = re.compile(r"[A-Za-z0-9_\-, |]*")
+MARKER_PREFIX = ".flow-active-"
 EXIT_OK, EXIT_ERROR, EXIT_REJECTED, EXIT_BLOCKED, EXIT_FAILED = 0, 1, 2, 3, 4
 NODE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 STATE_REF_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -404,6 +407,54 @@ def _tool_policy_errors(policy, nodes: dict) -> list[str]:
     return errors
 
 
+def hook_matcher_matches(matcher: str, tool: str) -> bool:
+    """Claude Code hook matcher semantics: only letters/digits/_/-/space/,/| => exact-match alternatives
+    (empty or "*" matches everything); anything else is an unanchored regex search."""
+    if matcher in ("", "*"):
+        return True
+    if EXACT_MATCHER_RE.fullmatch(matcher):
+        return tool in [a.strip() for a in re.split(r"[|,]", matcher) if a.strip()]
+    return re.search(matcher, tool) is not None
+
+
+def build_hook_matcher(policy: dict) -> str:
+    """Matcher of the generated hook: explicit `hooks.matcher`, else built-in tools plus every rule's `tools`."""
+    explicit = policy.get("hooks", {}).get("matcher")
+    if explicit is not None:
+        return explicit
+    parts: list[str] = list(BUILTIN_HOOK_TOOLS)
+    for rule in policy.get("rules", []):
+        tools = rule["tools"]
+        for part in (tools.split("|") if LITERAL_TOOLS_RE.fullmatch(tools) else [f"(?:{tools})"]):
+            if part not in parts:
+                parts.append(part)
+    return "|".join(parts)
+
+
+def _tool_policy_coverage(policy: dict) -> tuple[list[str], list[str]]:
+    """With a custom `hooks.matcher`, check every rule's `tools` is covered (errors) or cannot be proven (warnings)."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    matcher = policy.get("hooks", {}).get("matcher")
+    if matcher is None or not isinstance(policy.get("rules"), list):
+        return errors, warnings
+    alternatives = matcher.split("|")
+    for i, rule in enumerate(policy["rules"]):
+        tools = rule.get("tools") if isinstance(rule, dict) else None
+        if not isinstance(tools, str):
+            continue
+        where = f"tool_policy.rules[{i}]"
+        if LITERAL_TOOLS_RE.fullmatch(tools):
+            missing = [t for t in tools.split("|") if not hook_matcher_matches(matcher, t)]
+            if missing:
+                errors.append(f"{where}: tools {', '.join(missing)} never reach the hook because hooks.matcher "
+                              f"'{matcher}' does not match them; the rule would never fire (widen the matcher or drop it)")
+        elif tools not in alternatives:
+            warnings.append(f"{where}: cannot prove hooks.matcher '{matcher}' covers tools regex '{tools}'; "
+                            "verify manually or omit hooks.matcher to derive it from the rules")
+    return errors, warnings
+
+
 def _is_str_list(value) -> bool:
     return isinstance(value, list) and bool(value) and all(isinstance(v, str) for v in value)
 
@@ -479,6 +530,10 @@ def validate_workflow(wf) -> tuple[list[str], list[str]]:
         if e["to"] == START:
             errors.append(f"edges[{i}]: START cannot be a target")
     errors += _on_error_errors(wf)
+    if "tool_policy" in wf:
+        cov_errors, cov_warnings = _tool_policy_coverage(wf["tool_policy"])
+        errors += cov_errors
+        warnings += cov_warnings
     if errors:
         return errors, warnings
     adj = adjacency(wf)
@@ -835,6 +890,15 @@ class Run:
     def save(self) -> None:
         self._write("state.json", self.state)
         self._write("status.json", self.st)
+        self._sync_marker()
+
+    def _sync_marker(self) -> None:
+        """`<run dir parent>/.flow-active-<name>` exists while the run is running/awaiting (read by tool_guard.py)."""
+        marker = self.dir.parent / (MARKER_PREFIX + self.wf["name"])
+        if self.st["status"] in ("running", "awaiting"):
+            marker.write_text(json.dumps({"status": "active", "run_dir": str(self.dir)}), encoding="utf-8")
+        else:
+            marker.unlink(missing_ok=True)
 
     def load(self) -> "Run":
         try:
@@ -1321,7 +1385,9 @@ MESSAGES: dict[str, dict] = {
                             "Rules are enforced by the PreToolUse hook `hooks/tool_guard.py` (matcher is a regex, so "
                             "`mcp__.*` covers MCP tools); a blocked call prints its reason, so report it and do not work around it. "
                             "Limits: once the skill has been invoked the hook stays active for the whole session "
-                            "(it passes when no run is active), and it does not cover tool calls made by subagents.",
+                            "(it passes when no run is active), and it does not cover tool calls made by subagents. "
+                            "It also denies Write/Edit into `.flow-run/` and Bash commands that touch `.flow-run` without "
+                            "going through `scripts/flow.py` (best-effort, not a security boundary); never edit run state by hand.",
         "tg_test_doc": "Smoke tests for hooks/tool_guard.py. Extend them with your own rules.",
         "tg_test_tool": "first tool name of the first rule",
         "tg_test_adapt": "TODO: adapt to your rules (node, path_regex)",
@@ -1403,7 +1469,9 @@ Deterministic normalization only (trim, canonicalize, redact known patterns). Ex
                             "ルールは PreToolUse フック `hooks/tool_guard.py` が強制する（matcher は正規表現なので "
                             "`mcp__.*` で MCP ツールも対象になる）。ブロックされたら理由を報告し、回避策は取らない。"
                             "制限: 一度スキルを呼び出すとフックはセッション全体で有効なままになる（実行中のランが無ければ通過する）。"
-                            "サブエージェントのツール呼び出しは対象外である。",
+                            "サブエージェントのツール呼び出しは対象外である。"
+                            "また `.flow-run/` への Write/Edit と、`scripts/flow.py` を介さず `.flow-run` に触れる Bash も拒否する"
+                            "（ベストエフォートでありセキュリティ境界ではない）。実行状態を手で編集しない。",
         "tg_test_doc": "hooks/tool_guard.py のスモークテスト。自分のルールに合わせて拡張すること。",
         "tg_test_tool": "最初のルールの最初のツール名",
         "tg_test_adapt": "TODO: ルール（node, path_regex）に合わせて調整する",
@@ -1814,7 +1882,7 @@ def render_frontmatter(wf: dict, t: dict) -> str:
             if policy.get(key):
                 lines += [f"{fm_key}:"] + [f"  - {json.dumps(tool)}" for tool in policy[key]]
         if policy.get("rules"):
-            matcher = policy.get("hooks", {}).get("matcher", DEFAULT_HOOK_MATCHER)
+            matcher = build_hook_matcher(policy)
             command = 'python3 "${CLAUDE_PLUGIN_ROOT}/hooks/tool_guard.py"'
             lines += ["hooks:", "  PreToolUse:", f"    - matcher: {json.dumps(matcher)}", "      hooks:",
                       "        - type: command", f"          command: {json.dumps(command)}",
