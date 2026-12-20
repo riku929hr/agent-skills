@@ -107,7 +107,7 @@ def test_scaffold_emits_frontmatter_keys(tmp_path):
     assert '\nallowed-tools:\n  - "Read"' in fm
     assert '\ndisallowed-tools:\n  - "WebFetch"' in fm
     assert "  PreToolUse:" in fm
-    assert '- matcher: "Write|Edit|Bash|mcp__.*"' in fm
+    assert '- matcher: "Write|Edit|MultiEdit|NotebookEdit|Bash|(?:Write|Edit|Bash|mcp__.*)"' in fm
     assert 'command: "python3 \\"${CLAUDE_PLUGIN_ROOT}/hooks/tool_guard.py\\""' in fm
     assert "timeout: 10" in fm and "onFailure: block" in fm
 
@@ -117,14 +117,14 @@ def test_scaffold_frontmatter_is_valid_yaml_when_pyyaml_available(tmp_path):
     data = yaml.safe_load(frontmatter(scaffold(tmp_path, with_policy()) / "SKILL.md"))
     hook = data["hooks"]["PreToolUse"][0]
     assert data["allowed-tools"] == ["Read"] and data["disallowed-tools"] == ["WebFetch"]
-    assert hook["matcher"] == "Write|Edit|Bash|mcp__.*"
+    assert hook["matcher"] == "Write|Edit|MultiEdit|NotebookEdit|Bash|(?:Write|Edit|Bash|mcp__.*)"
     assert hook["hooks"][0] == {"type": "command", "command": 'python3 "${CLAUDE_PLUGIN_ROOT}/hooks/tool_guard.py"',
                                 "timeout": 10, "onFailure": "block"}
 
 
 def test_scaffold_default_matcher_and_no_hooks_without_rules(tmp_path):
     wf = with_policy({"rules": [{"node": "*", "tools": "Write", "action": "deny", "reason": "r"}]})
-    assert '- matcher: "Write|Edit|NotebookEdit|Bash"' in frontmatter(scaffold(tmp_path, wf) / "SKILL.md")
+    assert '- matcher: "Write|Edit|MultiEdit|NotebookEdit|Bash"' in frontmatter(scaffold(tmp_path, wf) / "SKILL.md")
     tmp2 = tmp_path / "b"
     tmp2.mkdir()
     out2 = scaffold(tmp2, with_policy({"disallowed_tools": ["Write"]}))
@@ -320,21 +320,65 @@ def test_default_matcher_is_union_of_rules_with_bash():
                         {"node": "*", "tools": "mcp__.*", "action": "deny", "reason": "r"},
                         {"node": "*", "tools": "mcp__.*", "action": "deny", "reason": "r2"}]}
     matcher = flow.build_hook_matcher(policy)
-    assert matcher == "Write|Edit|NotebookEdit|Bash|Task|(?:mcp__.*)"
+    assert matcher == "Write|Edit|MultiEdit|NotebookEdit|Bash|Task|(?:mcp__.*)"
     re.compile(matcher)
     for tool in ("Bash", "NotebookEdit", "Task", "mcp__x__y"):
         assert flow.hook_matcher_matches(matcher, tool)
 
 
-def test_explicit_matcher_is_kept():
-    assert flow.build_hook_matcher({"hooks": {"matcher": "Foo"}, "rules": []}) == "Foo"
+BUILTINS = ("Write", "Edit", "MultiEdit", "NotebookEdit", "Bash")
+
+
+def test_narrow_explicit_matcher_is_widened_with_builtins():
+    m = flow.build_hook_matcher({"hooks": {"matcher": "mcp__.*"}, "rules": []})
+    assert m == "Write|Edit|MultiEdit|NotebookEdit|Bash|(?:mcp__.*)"
+    re.compile(m)
+    for tool in (*BUILTINS, "mcp__srv__tool"):
+        assert flow.hook_matcher_matches(m, tool)
+
+
+def test_explicit_exact_alternatives_are_flattened_and_deduped():
+    m = flow.build_hook_matcher({"hooks": {"matcher": "Foo, Bash|Foo|Task"}, "rules": []})
+    assert m == "Write|Edit|MultiEdit|NotebookEdit|Bash|Foo|Task"
+    for tool in (*BUILTINS, "Foo", "Task"):
+        assert flow.hook_matcher_matches(m, tool)
+    assert not flow.hook_matcher_matches(m, "Read")
+
+
+def test_explicit_regex_is_wrapped_and_wildcard_stays_wildcard():
+    assert flow.build_hook_matcher({"hooks": {"matcher": "^(Foo|Bar)$"}}) == \
+        "Write|Edit|MultiEdit|NotebookEdit|Bash|(?:^(Foo|Bar)$)"
+    assert flow.build_hook_matcher({"hooks": {"matcher": "*"}}) == "*"
+
+
+def test_scaffold_custom_narrow_matcher_still_covers_builtins(tmp_path):
+    wf = with_policy({"hooks": {"matcher": "mcp__.*"},
+                      "rules": [{"node": "*", "tools": "mcp__.*", "action": "deny", "reason": "r"}]})
+    assert flow.validate_workflow(wf)[0] == []
+    fm = frontmatter(scaffold(tmp_path, wf) / "SKILL.md")
+    assert '- matcher: "Write|Edit|MultiEdit|NotebookEdit|Bash|(?:mcp__.*)"' in fm
+
+
+def test_custom_matcher_without_builtins_is_not_an_error():
+    wf = with_policy({"hooks": {"matcher": "Task"}, "rules": []})
+    assert errors_of(wf) == []
+
+
+def test_rule_coverage_uses_combined_matcher():
+    # Bash is not in the custom matcher but the built-ins cover it -> no error
+    ok = with_policy({"hooks": {"matcher": "Task"},
+                      "rules": [{"node": "*", "tools": "Bash|MultiEdit", "action": "deny", "reason": "r"}]})
+    assert errors_of(ok) == []
+    bad = with_policy({"hooks": {"matcher": "Task"},
+                       "rules": [{"node": "*", "tools": "Grep", "action": "deny", "reason": "r"}]})
+    assert any("Grep" in e and "never reach the hook" in e for e in errors_of(bad))
 
 
 def test_custom_matcher_not_covering_literal_rule_is_error():
     wf = with_policy({"hooks": {"matcher": "Write|Edit"},
-                      "rules": [{"node": "*", "tools": "Bash|NotebookEdit", "action": "deny", "reason": "r"}]})
+                      "rules": [{"node": "*", "tools": "Grep|Glob", "action": "deny", "reason": "r"}]})
     errs = errors_of(wf)
-    assert any("Bash, NotebookEdit" in e and "never reach the hook" in e for e in errs), errs
+    assert any("Grep, Glob" in e and "never reach the hook" in e for e in errs), errs
 
 
 def test_custom_matcher_covering_literal_rule_is_ok():
@@ -356,7 +400,7 @@ def test_custom_matcher_with_regex_rule_warns_not_errors():
 def test_scaffold_matcher_for_bash_notebook_rules_without_custom_matcher(tmp_path):
     wf = with_policy({"rules": [{"node": "*", "tools": "NotebookEdit|Bash", "action": "deny", "reason": "r"}]})
     fm = frontmatter(scaffold(tmp_path, wf) / "SKILL.md")
-    assert '- matcher: "Write|Edit|NotebookEdit|Bash"' in fm
+    assert '- matcher: "Write|Edit|MultiEdit|NotebookEdit|Bash"' in fm
 
 
 # ---- built-in .flow-run protection ------------------------------------------

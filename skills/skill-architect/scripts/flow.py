@@ -37,7 +37,7 @@ SUBPROCESS_TIMEOUT = 60
 TOOL_POLICY_KEYS = ("allowed_tools", "disallowed_tools", "hooks", "rules")
 TOOL_RULE_KEYS = ("node", "tools", "action", "reason", "path_regex")
 NODE_GUARD_PHASES = ("before", "after", "transform")
-BUILTIN_HOOK_TOOLS = ("Write", "Edit", "NotebookEdit", "Bash")  # needed by tool_guard's built-in .flow-run protection
+BUILTIN_HOOK_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit", "Bash")  # needed by tool_guard's built-in .flow-run protection
 LITERAL_TOOLS_RE = re.compile(r"[A-Za-z0-9_]+(?:\|[A-Za-z0-9_]+)*")
 EXACT_MATCHER_RE = re.compile(r"[A-Za-z0-9_\-, |]*")
 MARKER_PREFIX = ".flow-active-"
@@ -418,11 +418,19 @@ def hook_matcher_matches(matcher: str, tool: str) -> bool:
 
 
 def build_hook_matcher(policy: dict) -> str:
-    """Matcher of the generated hook: explicit `hooks.matcher`, else built-in tools plus every rule's `tools`."""
+    """Matcher of the generated hook: the built-in tools (always, for the .flow-run protection) plus either the
+    explicit `hooks.matcher` (widened, never narrowed) or every rule's `tools`."""
     explicit = policy.get("hooks", {}).get("matcher")
-    if explicit is not None:
-        return explicit
     parts: list[str] = list(BUILTIN_HOOK_TOOLS)
+    if explicit is not None:
+        if explicit in ("", "*"):
+            return "*"
+        extra = ([a.strip() for a in re.split(r"[|,]", explicit) if a.strip()]
+                 if EXACT_MATCHER_RE.fullmatch(explicit) else [f"(?:{explicit})"])
+        for part in extra:
+            if part not in parts:
+                parts.append(part)
+        return "|".join(parts)
     for rule in policy.get("rules", []):
         tools = rule["tools"]
         for part in (tools.split("|") if LITERAL_TOOLS_RE.fullmatch(tools) else [f"(?:{tools})"]):
@@ -438,7 +446,8 @@ def _tool_policy_coverage(policy: dict) -> tuple[list[str], list[str]]:
     matcher = policy.get("hooks", {}).get("matcher")
     if matcher is None or not isinstance(policy.get("rules"), list):
         return errors, warnings
-    alternatives = matcher.split("|")
+    matcher = build_hook_matcher(policy)  # coverage is judged against the final, widened matcher
+    alternatives = matcher.split("|") + policy["hooks"]["matcher"].split("|")
     for i, rule in enumerate(policy["rules"]):
         tools = rule.get("tools") if isinstance(rule, dict) else None
         if not isinstance(tools, str):
@@ -447,8 +456,8 @@ def _tool_policy_coverage(policy: dict) -> tuple[list[str], list[str]]:
         if LITERAL_TOOLS_RE.fullmatch(tools):
             missing = [t for t in tools.split("|") if not hook_matcher_matches(matcher, t)]
             if missing:
-                errors.append(f"{where}: tools {', '.join(missing)} never reach the hook because hooks.matcher "
-                              f"'{matcher}' does not match them; the rule would never fire (widen the matcher or drop it)")
+                errors.append(f"{where}: tools {', '.join(missing)} never reach the hook because the effective hook matcher "
+                              f"'{matcher}' does not match them; the rule would never fire (widen hooks.matcher)")
         elif tools not in alternatives:
             warnings.append(f"{where}: cannot prove hooks.matcher '{matcher}' covers tools regex '{tools}'; "
                             "verify manually or omit hooks.matcher to derive it from the rules")
