@@ -1,4 +1,4 @@
-"""Tests for scripts/flow.py. Run: uv run --with pytest pytest skills/skill-architect/tests"""
+"""Tests for scripts/flow.py. Run: uv run --with pytest pytest skills/deterministic-skill-builder/tests"""
 import copy
 import json
 import shutil

@@ -1,9 +1,9 @@
 ---
-name: skill-architect
+name: deterministic-skill-builder
 description: Design and generate a deterministic Agent Skill for complex or high-risk tasks, where ordering, routing, loop bounds, and guardrails are enforced by a script instead of the LLM. Uses ADK 2.x graph-workflow concepts as a design method only. Use for requests like "design a skill with guardrails", "make the skill behave deterministically", 「ガードレール付きのスキルを作りたい」「決定的に動くスキルにしたい」. Not for simple, low-risk, single-step skills; use skill-creator for those.
 ---
 
-# skill-architect: ADK-inspired Agent Skill Maker
+# deterministic-skill-builder: ADK-inspired Agent Skill Builder
 
 Turn a complex task into a Claude Agent Skill whose control flow is **deterministic**. The method comes from Google ADK 2.x graph workflows: nodes plus routed edges, callbacks as guardrails, and trajectory-based evaluation. The runtime is `scripts/flow.py` (Python 3.10+, standard library only), which this skill copies into every generated skill.
 
